@@ -1,4 +1,5 @@
 .venv/
+.vercel/
 .env
 *.db
 *.db-wal

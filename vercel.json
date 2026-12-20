@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "regions": ["fra1"],
+  "functions": {
+    "app.py": {
+      "excludeFiles": "{nextapp/**,web/**,.venv/**,**/*.db,**/*.db-wal,**/*.db-shm}"
+    }
+  }
+}

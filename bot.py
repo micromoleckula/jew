@@ -21,7 +21,6 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
-    WebAppInfo,
 )
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -44,7 +43,6 @@ from money import (
     to_base_cents,
 )
 from store import BankFullError, Store, simplify_debts
-from webserver import start_webserver
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
@@ -53,9 +51,7 @@ log = logging.getLogger("jewish")
 
 HISTORY_PAGE = 8
 STATE_TTL = 10 * 60
-# Public HTTPS base URL of the WebView (e.g. https://xyz.ngrok-free.app).
-# Set from WEBAPP_URL env in main(); empty disables the WebView button.
-WEBAPP_URL = ""
+STATE_KIND = "fsm"
 
 
 def load_env(path=".env"):
@@ -75,8 +71,20 @@ def store(ctx: ContextTypes.DEFAULT_TYPE) -> Store:
     return ctx.application.bot_data["store"]
 
 
-def states(ctx: ContextTypes.DEFAULT_TYPE) -> dict:
-    return ctx.application.bot_data["states"]
+def get_state(st: Store, chat_id: int, user_id: int):
+    state = st.get_draft(chat_id, user_id, STATE_KIND)
+    if not state:
+        return None
+    if time.time() - float(state.get("ts", 0)) > STATE_TTL:
+        st.delete_draft(chat_id, user_id, STATE_KIND)
+        return None
+    return state
+
+
+def set_state(st: Store, chat_id: int, user_id: int, state: dict):
+    payload = dict(state)
+    payload["ts"] = time.time()
+    st.set_draft(chat_id, user_id, STATE_KIND, payload)
 
 
 def esc(text) -> str:
@@ -146,7 +154,7 @@ async def get_rates(ctx: ContextTypes.DEFAULT_TYPE, required: bool = False):
         return {"USD": 1.0, "EUR": 0.92, "GEL": 2.7, "UAH": 41.0}
 
 
-def menu_keyboard(is_member: bool, currency: str, chat_id=None):
+def menu_keyboard(is_member: bool, currency: str):
     rows = []
     if not is_member:
         rows.append([InlineKeyboardButton("✅ Вступить в общий банк", callback_data="join")])
@@ -168,10 +176,6 @@ def menu_keyboard(is_member: bool, currency: str, chat_id=None):
     rows.append([
         InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
     ])
-    if WEBAPP_URL and chat_id is not None:
-        rows.append([InlineKeyboardButton(
-            "🌐 Открыть WebView",
-            web_app=WebAppInfo(url=f"{WEBAPP_URL}/?chat_id={chat_id}"))])
     return InlineKeyboardMarkup(rows)
 
 
@@ -203,7 +207,7 @@ def render_main(st: Store, chat_id: int, viewer_id: int, rates: dict):
         lines.append(f"📊 Всего потрачено: {fmt_in(total, currency, rates)}")
     lines.append("")
     lines.append("<i>Траты делятся поровну между участниками. Суммы видны каждому в его валюте.</i>")
-    return "\n".join(lines), menu_keyboard(member is not None, currency, chat_id)
+    return "\n".join(lines), menu_keyboard(member is not None, currency)
 
 
 def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
@@ -417,13 +421,8 @@ async def require_member(ctx, chat_id, user_id) -> bool:
     return store(ctx).get_member(chat_id, user_id) is not None
 
 
-async def set_state(ctx, chat_id, user_id, state: dict):
-    state["ts"] = time.time()
-    states(ctx)[(chat_id, user_id)] = state
-
-
-def clear_state(ctx, chat_id, user_id):
-    states(ctx).pop((chat_id, user_id), None)
+def clear_state(st: Store, chat_id: int, user_id: int):
+    st.delete_draft(chat_id, user_id, STATE_KIND)
 
 
 # --------------------------------------------------------- expense drafting
@@ -516,7 +515,7 @@ async def start_expense_prompt(update, ctx):
         "💡 Ответь <b>реплаем</b> на это сообщение (так работает даже с включённым privacy mode)."
     )
     msg = await update.effective_message.reply_text(text, parse_mode="HTML")
-    await set_state(ctx, chat_id, user_id, {
+    set_state(st, chat_id, user_id, {
         "step": "expense_input", "prompt_message_id": msg.message_id})
 
 
@@ -674,7 +673,7 @@ async def cmd_jewish(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.effective_message.reply_text(
                 "⚠️ Курсы валют временно недоступны, попробуй чуть позже.")
             return
-        await set_state(ctx, chat.id, user.id, {"step": "expense_draft", "draft": draft})
+        set_state(st, chat.id, user.id, {"step": "expense_draft", "draft": draft})
         text, kb = render_expense_confirm(st, chat.id, draft, rates, user.id)
         await update.effective_message.reply_text(text, reply_markup=kb, parse_mode="HTML")
         return
@@ -727,11 +726,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not message or not message.text:
         return
     st = store(ctx)
-    key = (chat.id, user.id)
-    state = states(ctx).get(key)
-    if not state or time.time() - state.get("ts", 0) > STATE_TTL:
-        if state:
-            clear_state(ctx, chat.id, user.id)
+    state = get_state(st, chat.id, user.id)
+    if not state:
         return
     # In groups with privacy mode only replies to the bot / commands arrive,
     # which is exactly the flow we want.
@@ -749,7 +745,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except RatesUnavailable:
             await message.reply_text("⚠️ Курсы валют временно недоступны, попробуй чуть позже.")
             return
-        await set_state(ctx, chat.id, user.id, {"step": "expense_draft", "draft": draft})
+        set_state(st, chat.id, user.id, {"step": "expense_draft", "draft": draft})
         text, kb = render_expense_confirm(st, chat.id, draft, rates, user.id)
         prompt_id = state.get("prompt_message_id")
         sent = False
@@ -782,7 +778,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         debt = -st.balances(chat.id).get(draft.get("debtor"), 0)
         if debt <= 0:
             await message.reply_text("У этого участника больше нет долга.")
-            clear_state(ctx, chat.id, user.id)
+            clear_state(st, chat.id, user.id)
             return
         if amount_base > debt:
             await message.reply_text(
@@ -791,7 +787,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         draft = dict(draft)
         draft["amount_base"] = amount_base
-        await set_state(ctx, chat.id, user.id, {"step": "settle_draft", "draft": draft})
+        set_state(st, chat.id, user.id, {"step": "settle_draft", "draft": draft})
         text, kb = render_settle_confirm(st, chat.id, user.id, draft, rates)
         sent = False
         prompt_id = state.get("prompt_message_id")
@@ -894,7 +890,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"{fmt_signed_in(bal, currency, rates)}")
             return
         st.remove_member(chat_id, user_id)
-        clear_state(ctx, chat_id, user_id)
+        clear_state(st, chat_id, user_id)
         text, kb = render_main(st, chat_id, user_id, rates)
         await edit_message(query, text, kb)
         await query.answer("Ты вышел из банка")
@@ -913,7 +909,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("exp:"):
-        state = states(ctx).get((chat_id, user_id)) or {}
+        state = get_state(st, chat_id, user_id) or {}
         draft = state.get("draft")
         if not draft:
             await alert("Трата устарела, добавь её заново.")
@@ -924,14 +920,14 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if st.get_member(chat_id, payer_id):
                 draft = dict(draft)
                 draft["payer"] = payer_id
-                await set_state(ctx, chat_id, user_id,
+                set_state(st, chat_id, user_id,
                                 {"step": "expense_draft", "draft": draft})
                 text, kb = render_expense_confirm(st, chat_id, draft, rates, user_id)
                 await edit_message(query, text, kb)
             await query.answer()
             return
         if action == "cancel":
-            clear_state(ctx, chat_id, user_id)
+            clear_state(st, chat_id, user_id)
             text, kb = render_main(st, chat_id, user_id, rates)
             await edit_message(query, text, kb)
             await query.answer("Отменено")
@@ -945,7 +941,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             expense_id = st.add_expense(
                 chat_id, draft["payer"], draft["added_by"], draft["title"],
                 draft["amount_minor"], draft["currency"], draft["amount_base"])
-            clear_state(ctx, chat_id, user_id)
+            clear_state(st, chat_id, user_id)
             names = name_map(st, chat_id)
             members = st.list_members(chat_id)
             share = draft["amount_base"] // max(len(members), 1)
@@ -970,20 +966,20 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("set:"):
-        state = states(ctx).get((chat_id, user_id)) or {}
+        state = get_state(st, chat_id, user_id) or {}
         draft = dict(state.get("draft") or {})
         rest = data[4:]
         if rest.startswith("debtor:"):
             draft["debtor"] = int(rest.split(":", 1)[1])
             draft.setdefault("payer", user_id)
-            await set_state(ctx, chat_id, user_id, {"step": "settle_draft", "draft": draft})
+            set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
             text, kb = render_settle_payers(st, chat_id, draft)
             await edit_message(query, text, kb)
             await query.answer()
             return
         if rest.startswith("payer:"):
             draft["payer"] = int(rest.split(":", 1)[1])
-            await set_state(ctx, chat_id, user_id, {"step": "settle_draft", "draft": draft})
+            set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
             text, kb = render_settle_amount(st, chat_id, user_id, draft, rates)
             await edit_message(query, text, kb)
             await query.answer()
@@ -994,7 +990,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await alert("Долга уже нет.")
                 return
             draft["amount_base"] = debt
-            await set_state(ctx, chat_id, user_id, {"step": "settle_draft", "draft": draft})
+            set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
             text, kb = render_settle_confirm(st, chat_id, user_id, draft, rates)
             await edit_message(query, text, kb)
             await query.answer()
@@ -1004,12 +1000,12 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "✏️ Напиши сумму одной строкой, например <code>45</code> или <code>45 $</code> "
                 "(ответь реплаем на это сообщение).",
                 parse_mode="HTML")
-            await set_state(ctx, chat_id, user_id, {
+            set_state(st, chat_id, user_id, {
                 "step": "settle_custom", "draft": draft, "prompt_message_id": msg.message_id})
             await query.answer()
             return
         if rest == "cancel":
-            clear_state(ctx, chat_id, user_id)
+            clear_state(st, chat_id, user_id)
             text, kb = render_main(st, chat_id, user_id, rates)
             await edit_message(query, text, kb)
             await query.answer("Отменено")
@@ -1024,7 +1020,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except ValueError as exc:
                 await alert(str(exc))
                 return
-            clear_state(ctx, chat_id, user_id)
+            clear_state(st, chat_id, user_id)
             names = name_map(st, chat_id)
             currency = viewer_currency(st, chat_id, user_id)
             text = (
@@ -1080,6 +1076,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def start_expense_prompt_from_query(query, ctx, chat_id, user_id):
+    st = store(ctx)
     text = (
         "➕ <b>Новая трата</b>\n\n"
         "Напиши одной строкой товар и сумму с валютой, например:\n"
@@ -1089,7 +1086,7 @@ async def start_expense_prompt_from_query(query, ctx, chat_id, user_id):
         "💡 Ответь <b>реплаем</b> на это сообщение."
     )
     msg = await query.message.reply_text(text, parse_mode="HTML")
-    await set_state(ctx, chat_id, user_id, {
+    set_state(st, chat_id, user_id, {
         "step": "expense_input", "prompt_message_id": msg.message_id})
 
 
@@ -1107,38 +1104,34 @@ async def post_init(app: Application):
     ])
 
 
-def main():
-    load_env()
-    token = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN")
-    if not token:
-        raise SystemExit(
-            "Нет TELEGRAM_BOT_TOKEN. Создай бота у @BotFather и укажи токен "
-            "в .env (см. .env.example) или в переменной окружения.")
-    db_path = os.environ.get("DB_PATH", "jewish.db")
+def get_token() -> str:
+    return os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN") or ""
+
+
+def make_store() -> Store:
     try:
         max_members = int(os.environ.get("MAX_MEMBERS", "5"))
     except ValueError:
         max_members = 5
+    database_url = os.environ.get("DATABASE_URL")
+    if database_url:
+        return Store(max_members=max_members, database_url=database_url)
+    return Store(os.environ.get("DB_PATH", "jewish.db"), max_members=max_members)
+
+
+def build_application(app_store: Store) -> Application:
+    token = get_token()
+    if not token:
+        raise SystemExit(
+            "Нет TELEGRAM_BOT_TOKEN. Создай бота у @BotFather и укажи токен "
+            "в .env (см. .env.example) или в переменной окружения.")
     app = (
         Application.builder()
         .token(token)
         .post_init(post_init)
         .build()
     )
-    app_store = Store(db_path, max_members=max_members)
     app.bot_data["store"] = app_store
-    app.bot_data["states"] = {}
-
-    global WEBAPP_URL
-    WEBAPP_URL = (os.environ.get("WEBAPP_URL") or "").rstrip("/")
-    if WEBAPP_URL:
-        try:
-            webapp_port = int(os.environ.get("WEBAPP_PORT", "8080"))
-        except ValueError:
-            webapp_port = 8080
-        start_webserver(app_store, token, port=webapp_port)
-        log.info("webapp serving on :%d at %s", webapp_port, WEBAPP_URL)
-
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("jewish", cmd_jewish))
     app.add_handler(CommandHandler("add", cmd_add))
@@ -1148,8 +1141,19 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
+    return app
 
-    log.info("jewish bot starting (db=%s)", db_path)
+
+def main():
+    load_env()
+    if not get_token():
+        raise SystemExit(
+            "Нет TELEGRAM_BOT_TOKEN. Создай бота у @BotFather и укажи токен "
+            "в .env (см. .env.example) или в переменной окружения.")
+    app_store = make_store()
+    app = build_application(app_store)
+    where = "postgres" if os.environ.get("DATABASE_URL") else os.environ.get("DB_PATH", "jewish.db")
+    log.info("jewish bot starting (polling, db=%s)", where)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

@@ -5,11 +5,26 @@
 курс — exchangerate-api, фиксируется в момент записи), позволяет закрыть
 чужой долг и привязывать плательщика («платит за двоих»).
 
-> **Next.js-версия (Vercel + Neon):** папка [`nextapp/`](nextapp/README.md) — тот же
-> функционал, но хостится бесплатно и круглосуточно на Vercel, бот работает через
-> webhook, база — Neon Postgres. Python-версия ниже — запасная локальная.
+Всё управление — кнопками чат-панели `/jewish`. WebView больше нет.
 
-## Запуск
+## Режимы запуска
+
+Один код (`bot.py` + `store.py` + `money.py`), два режима:
+
+| Режим | Когда | База | Как работает |
+|---|---|---|---|
+| Локальный polling | разработка на Маке | SQLite (`jewish.db`) | `python bot.py`, бот сам забирает апдейты |
+| Vercel webhook | прод, круглосуточно | Neon Postgres (`DATABASE_URL`) | `app.py` (ASGI) принимает POST от Telegram |
+
+Черновики многошаговых сценариев (подтверждение траты, частичная оплата
+долга) лежат в таблице `bot_drafts`, поэтому webhook переживает холодные
+старты serverless-функций.
+
+Схема Neon совпадает со схемой бывшей Next-версии из `nextapp/`: если там
+уже были участники и траты, Python-бот их подхватит. Локальная SQLite-база
+в Neon не мигрирует.
+
+## Локальный запуск
 
 1. Создай бота у [@BotFather](https://t.me/BotFather): `/newbot`, скопируй токен.
 2. Включи бота в группе. **Важно:** у BotFather выполни `/setprivacy` → выбери бота → `Disable`
@@ -27,23 +42,34 @@ python3 -m venv .venv
    `/jewish` открывает меню: ➕ Добавить трату · 💰 Балансы · 🧾 История ·
    💸 Оплатить долг · 🔗 Привязка · 👥 Участники · 🌍 Валюта.
 
-## WebView (Mini App)
+## Деплой на Vercel (Python, из корня репозитория)
 
-На панели `/jewish` есть кнопка «🌐 Открыть WebView» — тот же банк, но
-интерфейсом внутри Telegram: у каждого свой экран и своя валюта, чужие
-клики по панели не мешают. WebView требует публичный HTTPS-адрес:
+Vercel собирает **корень** репозитория: там лежит `app.py` (ASGI-вход
+Python-рантайма), `requirements.txt` и `vercel.json` (регион функций `fra1` —
+рядом с Neon `eu-central-1`). Папка `nextapp/` в бандл не попадает
+(`excludeFiles`), Next-версия больше не деплоится и не нужна.
+
+1. **Проект Vercel:** Settings → General → **Root Directory = корень (`nextapp` убрать)** → Save.
+2. **Environment Variables (Production):**
+   - `TELEGRAM_BOT_TOKEN` (или `BOT_TOKEN`) — рабочий токен от BotFather;
+   - `DATABASE_URL` — **pooled**-строка Neon (`*-pooler.*`);
+   - опционально `TELEGRAM_WEBHOOK_SECRET` — случайная строка, сверяется с заголовком Telegram;
+   - опционально `MAX_MEMBERS=5`.
+3. **Deploy.** Билд должен найти Python-entrypoint `app.py` и задеплоить
+   функцию. Проверка: `https://<домен>/` отдаёт `{"ok": true, ...}`,
+   `GET /api/telegram` — 405.
+4. **Webhook** (один раз; polling локально при этом должен быть остановлен —
+   с одним токеном одновременно живут только polling ИЛИ webhook):
 
 ```bash
-# 1) поставь ngrok (brew install ngrok) и пробрось порт бота:
-ngrok http 8080
-# 2) в .env укажи выданный адрес:
-WEBAPP_URL=https://xxxx.ngrok-free.app
-# 3) перезапусти бота (.venv/bin/python bot.py) — сервер WebView стартует сам
+curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://<домен>.vercel.app/api/telegram","drop_pending_updates":true,"allowed_updates":["message","callback_query"]}'
 ```
 
-Одновременно должны работать бот и туннель. Для постоянной работы адрес
-должен быть стабильным (VPS / Railway / Render): адрес ngrok меняется
-при каждом перезапуске, тогда обновляй `WEBAPP_URL` в `.env`.
+   Если задан `TELEGRAM_WEBHOOK_SECRET`, добавь в JSON `"secret_token":"<тот же секрет>"`.
+
+5. В группе: `/jewish` — панель придёт уже от задеплоенного бота.
 
 ## Быстрые команды
 
