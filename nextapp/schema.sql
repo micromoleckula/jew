@@ -2,10 +2,8 @@ CREATE TABLE IF NOT EXISTS banks (
     chat_id BIGINT PRIMARY KEY,
     title TEXT,
     panel_message_id BIGINT,
-    access_code_hash TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-ALTER TABLE banks ADD COLUMN IF NOT EXISTS access_code_hash TEXT;
 CREATE TABLE IF NOT EXISTS members (
     chat_id BIGINT NOT NULL,
     user_id BIGINT NOT NULL,

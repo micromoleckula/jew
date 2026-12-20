@@ -1,21 +1,23 @@
-# /jewish на Next.js + Vercel + Neon
+# /jewish на Next.js + Vercel + Neon (только бот)
 
-Полностью бесплатный и круглосуточный вариант бота: Mini App и API на Next.js
-(хостинг Vercel), бот работает через webhook (grammY), база — Neon Postgres.
-Python-версия в корне проекта — запасная, обе одновременно с одним токеном не работают.
+Бесплатный круглосуточный Telegram-бот без веб-интерфейса: Next.js на Vercel
+принимает webhook (grammY), база — Neon Postgres. Всё управление — кнопками
+в чате: траты, погашение долгов, привязка, балансы, история, инструкция.
+
+Python-версия в корне проекта — запасная локальная, обе одновременно с одним
+токеном не работают.
 
 ## Архитектура
 
-- `app/page.tsx` — Mini App (открывается из Telegram кнопкой «🌐 Открыть WebView»): траты, балансы, долги, привязка, история.
-- `app/api/state` — GET состояния банка для WebView (авторизация по подписи initData).
-- `app/api/action` — POST действий: join / expense / settle / link / currency / leave.
-- `app/api/telegram` — webhook бота: панель `/jewish`, быстрая трата `/jewish Продукты 120 GEL`, балансы, история, инструкция.
-- `lib/db.ts` — Neon-слой (та же семантика: деление поровну, привязка, погашение-«подарок»), `lib/money.ts` — парсинг/курсы (exchangerate-api), `lib/auth.ts` — проверка подписи Telegram.
+- `app/api/telegram` — webhook: вся логика бота (панель `/jewish`, трата кнопкой или `/jewish Продукты 120 GEL`, погашение долгов полностью/частично, привязка плательщика, балансы, история, валюта, инструкция). Многошаговые флоу хранят черновики в таблице `bot_drafts`.
+- `lib/bot.ts` — рендер экранов панели и обработчики команд/колбэков/ответов на подсказки.
+- `lib/db.ts` — Neon-слой: банки по чатам, до 5 участников, деление поровну, доля привязанного уходит его плательщику, погашение чужого долга — «подарок».
+- `lib/money.ts` — парсинг сумм (USD/EUR/GEL/UAH), курсы exchangerate-api, хранение в USD-центах по курсу момента траты.
 - `schema.sql` — схема базы.
 
 ## Деплой (один раз)
 
-1. **Neon**: создай проект на neon.tech, скопируй connection string.
+1. **Neon**: создай проект (регион — ближе к Vercel-функциям, напр. Frankfurt `eu-central-1`), скопируй connection string.
 2. **База**: локально
    ```bash
    cp .env.local.example .env.local   # впиши DATABASE_URL и BOT_TOKEN
@@ -23,15 +25,14 @@ Python-версия в корне проекта — запасная, обе о
    npm run db:init
    ```
    (Альтернатива: вставить `schema.sql` в Neon SQL Editor.)
-3. **Vercel**: импортируй репозиторий, Root Directory = `nextapp`. Задай env:
-   `BOT_TOKEN`, `DATABASE_URL`, `APP_URL=https://<твой-проект>.vercel.app`.
-4. **Webhook**: после первого деплоя укажи Telegram адрес бота:
+3. **Vercel**: импортируй репозиторий, Root Directory = `nextapp`. Задай env: `BOT_TOKEN`, `DATABASE_URL` (Production). Регион функций — тот же, что у Neon (напр. `fra1`).
+4. **Webhook**:
    ```bash
    curl "https://api.telegram.org/bot<TOKEN>/setWebhook?url=https://<твой-проект>.vercel.app/api/telegram&drop_pending_updates=true"
    ```
-5. **Останови Python-бота**, если он запущен: polling и webhook с одним токеном конфликтуют.
+5. **Останови Python-бота**, если запущен: polling и webhook с одним токеном конфликтуют.
 
-Дальше: в группе `/jewish` → «🌐 Открыть WebView». Никаких туннелей не нужно — адрес постоянный.
+Дальше: в группе `/jewish` — панель бота. Никаких туннелей и серверов не нужно.
 
 ## Локальная разработка
 
@@ -39,24 +40,13 @@ Python-версия в корне проекта — запасная, обе о
 npm install
 cp .env.local.example .env.local   # DATABASE_URL, BOT_TOKEN
 npm run db:init
-npm run dev                        # http://localhost:3000
+npm run dev                        # http://localhost:3000/api/telegram — только webhook
 ```
 
-Для теста WebView в обычном браузере: задай `WEBAPP_DEV_USER_ID=<твой Telegram id>`
-и открой `http://localhost:3000/?chat_id=<id-группы>&dev_user=<тот же id>`.
-В настоящем Telegram для этого ничего не нужно — работает подпись initData.
-
-## Работа без Telegram (браузер)
-
-Сайт самодостаточен: друзья могут пользоваться им в обычном браузере, без Telegram-бота.
-
-1. Любой участник в WebView задаёт код доступа: вкладка «Балансы» → «🔐 Код доступа для браузера» (4–8 цифр).
-2. Делишься ссылкой `https://<домен>/?chat_id=<ID-группы>` и кодом.
-3. В браузере: ввод ID группы + кода → выбор себя из участников (или «Новый участник» с именем) → сессия в httpOnly-куке на 30 дней.
-
-Telegram остаётся одним из способов входа (initData), боту для браузерного режима не нужно ничего: ни webhook, ни запущенного процесса. Для подписи браузерных сессий используется `AUTH_SECRET`, если не задан — `BOT_TOKEN`.
+Локально бота гонять удобнее всё же Python-версией из корня (polling), Next-версия — продовая.
 
 ## Заметки
 
 - Данные Python-версии (SQLite) автоматически не мигрируют — это свежий старт на Neon.
 - Vercel Hobby бесплатен для персональных проектов; Neon free — 0.5 GB хранилища, для 5 человек хватит с запасом.
+- Колонка `banks.access_code_hash` в существующей базе может остаться от удалённого браузерного входа — не используется, можно дропнуть вручную.
