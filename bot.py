@@ -402,19 +402,61 @@ async def show_panel(ctx, chat_id: int, viewer_id: int, screen="main", offset=0)
         text, kb = render_instruction()
     else:
         text, kb = render_main(st, chat_id, viewer_id, rates)
-    bank = st.get_bank(chat_id)
     bot = ctx.application.bot
-    if bank and bank.get("panel_message_id"):
+    panel_id = get_user_panel_id(st, chat_id, viewer_id)
+    if panel_id:
         try:
             await bot.edit_message_text(
-                chat_id=chat_id, message_id=bank["panel_message_id"],
+                chat_id=chat_id, message_id=panel_id,
                 text=text, reply_markup=kb, parse_mode="HTML")
             return
-        except BadRequest:
-            pass
+        except BadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
     msg = await bot.send_message(
         chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
-    st.set_panel_message_id(chat_id, msg.message_id)
+    set_user_panel_id(st, chat_id, viewer_id, msg.message_id)
+
+
+def get_user_panel_id(st: Store, chat_id: int, user_id: int):
+    """Each member has their OWN panel message (stored as a bot_draft);
+    navigating it never changes anyone else's screen."""
+    draft = st.get_draft(chat_id, user_id, f"panel:{user_id}")
+    if draft and draft.get("message_id"):
+        return int(draft["message_id"])
+    return None
+
+
+def set_user_panel_id(st: Store, chat_id: int, user_id: int, message_id: int):
+    st.set_draft(chat_id, user_id, f"panel:{user_id}", {"message_id": int(message_id)})
+
+
+async def edit_user_panel(ctx, chat_id: int, user_id: int, text, kb):
+    """Edit this user's own panel in place. Returns its id or None."""
+    panel_id = get_user_panel_id(store(ctx), chat_id, user_id)
+    if panel_id:
+        try:
+            await ctx.application.bot.edit_message_text(
+                chat_id=chat_id, message_id=panel_id,
+                text=text, reply_markup=kb, parse_mode="HTML")
+            return panel_id
+        except Exception:
+            pass  # panel too old/deleted: caller falls back to a reply
+    return None
+
+
+async def send_as_user_panel(update, ctx, text, kb=None):
+    """Show text on the caller's own panel; send a new personal message
+    only if they have no editable panel yet. Returns the message id."""
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    edited = await edit_user_panel(ctx, chat_id, user_id, text, kb)
+    if edited:
+        return edited
+    msg = await update.effective_message.reply_text(
+        text, reply_markup=kb, parse_mode="HTML")
+    set_user_panel_id(store(ctx), chat_id, user_id, msg.message_id)
+    return msg.message_id
 
 
 async def require_member(ctx, chat_id, user_id) -> bool:
@@ -497,14 +539,7 @@ async def build_expense_draft(ctx, chat_id, user_id, text):
     return draft, rates
 
 
-async def start_expense_prompt(update, ctx):
-    chat_id = update.effective_chat.id
-    user_id = update.effective_user.id
-    st = store(ctx)
-    st.ensure_bank(chat_id, update.effective_chat.title)
-    if not await require_member(ctx, chat_id, user_id):
-        await show_panel(ctx, chat_id, user_id, "main")
-        return
+def expense_prompt():
     text = (
         "➕ <b>Новая трата</b>\n\n"
         "Напиши одной строкой товар и сумму с валютой, например:\n"
@@ -514,9 +549,23 @@ async def start_expense_prompt(update, ctx):
         "<code>Coffee $12.50</code>\n\n"
         "💡 Ответь <b>реплаем</b> на это сообщение (так работает даже с включённым privacy mode)."
     )
-    msg = await update.effective_message.reply_text(text, parse_mode="HTML")
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("❌ Отмена", callback_data="exp:cancel")]])
+    return text, kb
+
+
+async def start_expense_prompt(update, ctx):
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    st = store(ctx)
+    st.ensure_bank(chat_id, update.effective_chat.title)
+    if not await require_member(ctx, chat_id, user_id):
+        await show_panel(ctx, chat_id, user_id, "main")
+        return
+    text, kb = expense_prompt()
+    prompt_id = await send_as_user_panel(update, ctx, text, kb)
     set_state(st, chat_id, user_id, {
-        "step": "expense_input", "prompt_message_id": msg.message_id})
+        "step": "expense_input", "prompt_message_id": prompt_id})
 
 
 # ------------------------------------------------------------- settlements
@@ -675,7 +724,7 @@ async def cmd_jewish(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         set_state(st, chat.id, user.id, {"step": "expense_draft", "draft": draft})
         text, kb = render_expense_confirm(st, chat.id, draft, rates, user.id)
-        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+        await send_as_user_panel(update, ctx, text, kb)
         return
     await show_panel(ctx, chat.id, user.id, "main")
 
@@ -701,14 +750,11 @@ async def cmd_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     st = store(ctx)
     st.ensure_bank(chat.id, chat.title)
     try:
-        _, created = st.join(chat.id, user.id, user.username, display_name(user))
+        st.join(chat.id, user.id, user.username, display_name(user))
     except BankFullError as exc:
         await update.effective_message.reply_text(f"⚠️ {exc}")
         return
     await show_panel(ctx, chat.id, user.id, "main")
-    if created:
-        await update.effective_message.reply_text(
-            "✅ Ты в общем банке. Траты теперь будут делиться и на тебя.")
 
 
 HELP_TEXT = INSTRUCTION_TEXT
@@ -820,6 +866,13 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     def alert(text):
         return query.answer(text, show_alert=True)
 
+    # Panels are personal: never let a click on someone else's panel
+    # change it (or act as for them).
+    my_panel = get_user_panel_id(st, chat_id, user_id)
+    if my_panel and query.message.message_id != my_panel:
+        await alert("Это панель другого участника. Открой свою командой /jewish")
+        return
+
     if data == "menu":
         text, kb = render_main(st, chat_id, user_id, rates)
         await edit_message(query, text, kb)
@@ -909,12 +962,18 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("exp:"):
+        action = data[4:]
+        if action == "cancel":
+            clear_state(st, chat_id, user_id)
+            text, kb = render_main(st, chat_id, user_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer("Отменено")
+            return
         state = get_state(st, chat_id, user_id) or {}
         draft = state.get("draft")
         if not draft:
             await alert("Трата устарела, добавь её заново.")
             return
-        action = data[4:]
         if action.startswith("payer:"):
             payer_id = int(action.split(":", 1)[1])
             if st.get_member(chat_id, payer_id):
@@ -925,12 +984,6 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 text, kb = render_expense_confirm(st, chat_id, draft, rates, user_id)
                 await edit_message(query, text, kb)
             await query.answer()
-            return
-        if action == "cancel":
-            clear_state(st, chat_id, user_id)
-            text, kb = render_main(st, chat_id, user_id, rates)
-            await edit_message(query, text, kb)
-            await query.answer("Отменено")
             return
         if action == "confirm":
             try:
@@ -996,12 +1049,16 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.answer()
             return
         if rest == "custom":
-            msg = await query.message.reply_text(
+            text = (
                 "✏️ Напиши сумму одной строкой, например <code>45</code> или <code>45 $</code> "
-                "(ответь реплаем на это сообщение).",
-                parse_mode="HTML")
+                "(ответь реплаем на это сообщение)."
+            )
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Отмена", callback_data="set:cancel")]])
+            await edit_message(query, text, kb)
             set_state(st, chat_id, user_id, {
-                "step": "settle_custom", "draft": draft, "prompt_message_id": msg.message_id})
+                "step": "settle_custom", "draft": draft,
+                "prompt_message_id": query.message.message_id})
             await query.answer()
             return
         if rest == "cancel":
@@ -1077,17 +1134,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def start_expense_prompt_from_query(query, ctx, chat_id, user_id):
     st = store(ctx)
-    text = (
-        "➕ <b>Новая трата</b>\n\n"
-        "Напиши одной строкой товар и сумму с валютой, например:\n"
-        "<code>Продукты 120 GEL</code>\n"
-        "<code>Такси — 45$</code>\n"
-        "<code>Ужин 300 грн</code>\n\n"
-        "💡 Ответь <b>реплаем</b> на это сообщение."
-    )
-    msg = await query.message.reply_text(text, parse_mode="HTML")
+    text, kb = expense_prompt()
+    await edit_message(query, text, kb)
     set_state(st, chat_id, user_id, {
-        "step": "expense_input", "prompt_message_id": msg.message_id})
+        "step": "expense_input", "prompt_message_id": query.message.message_id})
 
 
 async def on_error(update, ctx):
