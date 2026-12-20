@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>/jewish — общий банк</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; padding: 12px 12px 32px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--tg-theme-bg-color, #fff);
+    color: var(--tg-theme-text-color, #111);
+    font-size: 15px;
+  }
+  h1 { font-size: 19px; margin: 2px 0 2px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  .hint { color: var(--tg-theme-hint-color, #888); font-size: 13px; }
+  .card {
+    background: var(--tg-theme-secondary-bg-color, #f4f4f5);
+    border-radius: 14px; padding: 14px; margin-top: 12px;
+  }
+  .balance-big { font-size: 26px; font-weight: 700; margin: 4px 0; }
+  .tabs { display: flex; gap: 6px; margin-top: 14px; position: sticky; top: 8px; z-index: 2; }
+  .tabbtn {
+    flex: 1; border: 0; border-radius: 10px; padding: 9px 2px; font-size: 13px; cursor: pointer;
+    background: var(--tg-theme-secondary-bg-color, #eee); color: var(--tg-theme-hint-color, #777);
+  }
+  .tabbtn.active {
+    background: var(--tg-theme-button-color, #2aabee); color: var(--tg-theme-button-text-color, #fff);
+    font-weight: 600;
+  }
+  section { margin-top: 4px; }
+  input[type="text"], select {
+    width: 100%; padding: 11px 12px; font-size: 16px; border-radius: 10px; margin-top: 6px;
+    border: 1px solid var(--tg-theme-hint-color, #ccc);
+    background: var(--tg-theme-bg-color, #fff); color: var(--tg-theme-text-color, #111);
+    outline: none;
+  }
+  label.field { display: block; font-size: 13px; color: var(--tg-theme-hint-color, #888); margin-top: 10px; }
+  .row { display: flex; gap: 8px; } .row > * { flex: 1; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .chip {
+    border: 1px solid var(--tg-theme-hint-color, #bbb); background: transparent; cursor: pointer;
+    color: var(--tg-theme-text-color, #111); border-radius: 999px; padding: 7px 13px; font-size: 14px;
+  }
+  .chip.active {
+    background: var(--tg-theme-button-color, #2aabee); color: var(--tg-theme-button-text-color, #fff);
+    border-color: transparent; font-weight: 600;
+  }
+  .primary {
+    width: 100%; margin-top: 14px; border: 0; border-radius: 12px; padding: 13px; font-size: 16px; font-weight: 600;
+    cursor: pointer; background: var(--tg-theme-button-color, #2aabee);
+    color: var(--tg-theme-button-text-color, #fff);
+  }
+  .primary:disabled { opacity: .5; }
+  .danger-outline {
+    width: 100%; margin-top: 10px; border-radius: 12px; padding: 11px; cursor: pointer;
+    background: transparent; color: #e53935; border: 1px solid #e53935; font-size: 14px;
+  }
+  .ghost {
+    border: 0; border-radius: 12px; padding: 11px 14px; cursor: pointer;
+    background: var(--tg-theme-secondary-bg-color, #eee); color: var(--tg-theme-text-color, #111); font-size: 14px;
+  }
+  .listrow { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 8px 0; border-bottom: 1px solid rgba(127,127,127,.18); }
+  .listrow:last-child { border-bottom: 0; }
+  .listrow .amt { font-weight: 600; white-space: nowrap; }
+  .pos { color: #2e9e4f; } .neg { color: #e53935; }
+  .hist-item { padding: 9px 0; border-bottom: 1px solid rgba(127,127,127,.18); }
+  .hist-item:last-child { border-bottom: 0; }
+  .hist-item .meta { font-size: 12px; color: var(--tg-theme-hint-color, #888); margin-top: 2px; }
+  #toast {
+    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(80px);
+    background: rgba(0,0,0,.82); color: #fff; padding: 10px 18px; border-radius: 999px;
+    font-size: 14px; transition: transform .25s; z-index: 10; max-width: 90%; text-align: center;
+  }
+  #toast.show { transform: translateX(-50%) translateY(0); }
+  .center { text-align: center; padding-top: 40px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="loading" class="center hint">Загружаю банк…</div>
+<div id="errorBox" class="card" hidden></div>
+
+<div id="joinScreen" hidden>
+  <div class="card center">
+    <h1>💎 /jewish — общий банк</h1>
+    <p class="hint" id="joinText">Ты ещё не участник этого банка.</p>
+    <button class="primary" id="joinBtn">✅ Вступить в общий банк</button>
+  </div>
+</div>
+
+<main id="mainScreen" hidden>
+  <h1 id="bankTitle">Общий банк</h1>
+  <div class="hint" id="membersCount"></div>
+
+  <div class="card">
+    <div class="hint">Твой баланс</div>
+    <div class="balance-big" id="myBalance">—</div>
+    <div class="hint" id="myBalanceNote"></div>
+  </div>
+
+  <div class="card" id="transfersCard" hidden>
+    <h2>↔️ Кто кому переводит</h2>
+    <div id="transfersList"></div>
+  </div>
+
+  <nav class="tabs">
+    <button class="tabbtn active" data-tab="home">➕ Траты</button>
+    <button class="tabbtn" data-tab="balances">💰 Балансы</button>
+    <button class="tabbtn" data-tab="debts">💸 Долги</button>
+    <button class="tabbtn" data-tab="history">🧾 История</button>
+  </nav>
+
+  <section id="tab-home">
+    <div class="card">
+      <h2>➕ Новая трата</h2>
+      <label class="field">Товар
+        <input type="text" id="expTitle" placeholder="Продукты" maxlength="120">
+      </label>
+      <label class="field">Сумма и валюта</label>
+      <div class="row">
+        <input type="text" id="expAmount" placeholder="120,00" inputmode="decimal">
+      </div>
+      <div class="chips" id="expCurrChips"></div>
+      <label class="field">Кто платил</label>
+      <div class="chips" id="expPayerChips"></div>
+      <div class="hint" id="expSplitNote" style="margin-top:8px"></div>
+      <button class="primary" id="expSubmit">➕ Добавить трату</button>
+    </div>
+  </section>
+
+  <section id="tab-balances" hidden>
+    <div class="card">
+      <h2>🌍 Показывать в</h2>
+      <div class="chips" id="dispCurrChips"></div>
+      <div class="hint" style="margin-top:6px">Суммы у каждого свои — каждый выбирает валюту для себя.</div>
+    </div>
+    <div class="card">
+      <h2>💰 Балансы</h2>
+      <div id="balancesList"></div>
+    </div>
+    <div class="card">
+      <h2>👥 Участники</h2>
+      <div id="membersList"></div>
+      <button class="danger-outline" id="leaveBtn">🚪 Покинуть банк</button>
+    </div>
+  </section>
+
+  <section id="tab-debts" hidden>
+    <div class="card">
+      <h2>💸 Оплатить долг</h2>
+      <label class="field">Чей долг закрываем</label>
+      <div class="chips" id="debtorChips"></div>
+      <label class="field">Кто платит (можно за другого — это подарок, его баланс не изменится)</label>
+      <div class="chips" id="settlePayerChips"></div>
+      <label class="field">Сумма</label>
+      <div class="chips">
+        <button class="chip active" id="settleFullBtn" type="button">Погасить полностью</button>
+        <button class="chip" id="settleCustomBtn" type="button">Частично</button>
+      </div>
+      <div id="settleCustomRow" hidden>
+        <div class="row">
+          <input type="text" id="settleAmount" placeholder="45,00" inputmode="decimal">
+          <select id="settleCurrency">
+            <option>USD</option><option>EUR</option><option>GEL</option><option>UAH</option>
+          </select>
+        </div>
+      </div>
+      <div class="hint" id="settleHint" style="margin-top:8px"></div>
+      <button class="primary" id="settleSubmit">💸 Закрыть долг</button>
+    </div>
+
+    <div class="card">
+      <h2>🔗 Привязка плательщика</h2>
+      <div class="hint">Доли выбранного участника автоматически платит другой («платит за двоих»).</div>
+      <label class="field">Кого привязать</label>
+      <select id="linkWho"></select>
+      <label class="field">За него платит</label>
+      <select id="linkPayer"></select>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" id="linkSave" style="margin-top:0">🔗 Привязать</button>
+        <button class="ghost" id="linkOff" hidden>✖️ Снять</button>
+      </div>
+      <div id="linksList" style="margin-top:10px"></div>
+    </div>
+  </section>
+
+  <section id="tab-history" hidden>
+    <div class="card">
+      <h2>🧾 История</h2>
+      <div id="historyList"></div>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) {
+  tg.ready(); tg.expand();
+  // Native Mini App feel: Telegram chrome tinted to theme, fullscreen, no swipe-close.
+  try {
+    tg.setHeaderColor("bg_color");
+    tg.setBackgroundColor("bg_color");
+    if (tg.disableVerticalSwipes) tg.disableVerticalSwipes();
+    if (tg.requestFullscreen) tg.requestFullscreen();
+  } catch (e) { /* older clients: ignore */ }
+}
+const params = new URLSearchParams(location.search);
+const DEV_USER = params.get("dev_user") || "";
+let CHAT_ID = params.get("chat_id")
+  || (tg && tg.initDataUnsafe && tg.initDataUnsafe.chat && tg.initDataUnsafe.chat.id)
+  || "";
+
+const SYMBOLS = { USD: "$", EUR: "€", GEL: "₾", UAH: "₴" };
+const CODES = ["USD", "EUR", "GEL", "UAH"];
+let S = null;
+const UI = { expCurrency: "USD", expPayer: null, settleDebtor: null, settlePayer: null,
+             settleMode: "full", settleCurrency: "USD", linkWho: null, linkPayer: "" };
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function cur() { return (S && S.viewer && S.viewer.currency) || "USD"; }
+function fmtMinor(minor, code) {
+  const sign = minor < 0 ? "-" : "";
+  const v = Math.abs(Math.round(minor));
+  const whole = String(Math.floor(v / 100)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  return sign + whole + "," + String(v % 100).padStart(2, "0") + " " + (SYMBOLS[code] || code);
+}
+function fmtBase(cents, code) {
+  code = code || cur();
+  let rate = S && S.rates ? S.rates[code] : null;
+  if (!rate) { code = "USD"; rate = 1; }
+  return fmtMinor(Math.round(cents * rate), code);
+}
+function fmtSigned(cents, code) { return (cents > 0 ? "+" : "") + fmtBase(cents, code); }
+function memberName(id) {
+  const m = (S.members || []).find(x => x.id === id);
+  return m ? m.name : String(id);
+}
+function myBalance() {
+  const m = (S.members || []).find(x => x.id === S.viewer.id);
+  return m ? m.balance_base : 0;
+}
+function toast(msg, ok) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.classList.add("show");
+  try { if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred(ok === false ? "error" : "success"); } catch (e) {}
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+async function api(path, method, body) {
+  const headers = { "Content-Type": "application/json" };
+  const initData = (tg && tg.initData) || "";
+  if (initData) headers["X-Telegram-Init-Data"] = initData;
+  if (DEV_USER) headers["X-Dev-User-Id"] = DEV_USER;
+  const res = await fetch(path, {
+    method: method || "GET",
+    headers,
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("Ошибка " + res.status));
+  return data;
+}
+
+function chipsHTML(items, activeId) {
+  return items.map(it =>
+    `<button type="button" class="chip${String(it.id) === String(activeId) ? " active" : ""}" data-id="${esc(it.id)}">${esc(it.label)}</button>`
+  ).join("");
+}
+function bindChips(elId, onPick) {
+  const el = document.getElementById(elId);
+  el.addEventListener("click", e => {
+    const b = e.target.closest("[data-id]");
+    if (b) onPick(b.dataset.id);
+  });
+}
+
+async function load() {
+  if (!CHAT_ID) throw new Error("Открой WebView из панели /jewish в групповом чате");
+  S = await api("/api/state?chat_id=" + encodeURIComponent(CHAT_ID));
+  document.getElementById("loading").hidden = true;
+  document.getElementById("errorBox").hidden = true;
+  if (!S.is_member) {
+    document.getElementById("joinScreen").hidden = false;
+    document.getElementById("mainScreen").hidden = true;
+    document.getElementById("joinText").textContent =
+      `«${S.bank_title}»: участников ${S.member_count}/${S.max_members}. Вступи, чтобы делить траты.`;
+    return;
+  }
+  document.getElementById("joinScreen").hidden = true;
+  document.getElementById("mainScreen").hidden = false;
+  if (UI.expPayer === null) {
+    UI.expPayer = S.viewer.link_payer || S.viewer.id;
+    UI.settlePayer = S.viewer.id;
+    UI.expCurrency = cur();
+    UI.settleCurrency = cur();
+  }
+  const debtors = S.members.filter(m => m.balance_base < 0);
+  if (!UI.settleDebtor || !debtors.some(d => d.id === UI.settleDebtor)) {
+    UI.settleDebtor = debtors.length ? debtors[0].id : null;
+  }
+  render();
+}
+
+function render() {
+  document.getElementById("bankTitle").textContent = S.bank_title;
+  document.getElementById("membersCount").textContent =
+    `👥 ${S.member_count}/${S.max_members} участников`;
+  const bal = myBalance();
+  const balEl = document.getElementById("myBalance");
+  balEl.textContent = fmtSigned(bal);
+  balEl.className = "balance-big " + (bal > 0 ? "pos" : bal < 0 ? "neg" : "");
+  document.getElementById("myBalanceNote").textContent =
+    bal > 0 ? "Тебе должны — ты в плюсе 🙂" :
+    bal < 0 ? "Ты должен банку — погаси во вкладке «Долги»" : "Всё в ноль 🎉";
+
+  const tc = document.getElementById("transfersCard");
+  if (S.transfers && S.transfers.length) {
+    tc.hidden = false;
+    document.getElementById("transfersList").innerHTML = S.transfers.map(t =>
+      `<div class="listrow"><span>${esc(t.from_name)} → ${esc(t.to_name)}</span><span class="amt">${fmtBase(t.amount_base)}</span></div>`
+    ).join("");
+  } else tc.hidden = true;
+
+  // --- expense form chips
+  document.getElementById("expCurrChips").innerHTML =
+    chipsHTML(CODES.map(c => ({ id: c, label: c + " " + SYMBOLS[c] })), UI.expCurrency);
+  document.getElementById("expPayerChips").innerHTML =
+    chipsHTML(S.members.map(m => ({ id: m.id, label: m.name })), UI.expPayer);
+  document.getElementById("expSplitNote").textContent =
+    `Сумма поделится поровну на ${S.member_count} участн. Курс зафиксируется при добавлении.`;
+
+  // --- balances tab
+  document.getElementById("dispCurrChips").innerHTML =
+    chipsHTML(CODES.map(c => ({ id: c, label: c + " " + SYMBOLS[c] })), cur());
+  const sorted = [...S.members].sort((a, b) => b.balance_base - a.balance_base);
+  document.getElementById("balancesList").innerHTML = sorted.map(m => {
+    const note = m.balance_base > 0 ? "ему должны" : m.balance_base < 0 ? "должен" : "в ноль";
+    const you = m.id === S.viewer.id ? " ← ты" : "";
+    const link = m.link_payer ? `<div class="hint">🔗 платит ${esc(memberName(m.link_payer))}</div>` : "";
+    const cls = m.balance_base > 0 ? "pos" : m.balance_base < 0 ? "neg" : "";
+    return `<div class="listrow"><span>${esc(m.name)}${you}<div class="hint">${note}</div>${link}</span>` +
+      `<span class="amt ${cls}">${fmtSigned(m.balance_base)}</span></div>`;
+  }).join("");
+  document.getElementById("membersList").innerHTML = S.members.map(m => {
+    const link = m.link_payer ? ` · 🔗 платит ${esc(memberName(m.link_payer))}` : "";
+    return `<div class="listrow"><span>${esc(m.name)}${link}</span><span class="amt">${fmtSigned(m.balance_base)}</span></div>`;
+  }).join("");
+  document.getElementById("leaveBtn").hidden = myBalance() !== 0;
+
+  // --- debts tab
+  const debtors = S.members.filter(m => m.balance_base < 0);
+  document.getElementById("debtorChips").innerHTML = debtors.length
+    ? chipsHTML(debtors.map(m => ({ id: m.id, label: `${m.name} — ${fmtBase(-m.balance_base)}` })), UI.settleDebtor)
+    : `<span class="hint">Долгов нет 🎉</span>`;
+  document.getElementById("settlePayerChips").innerHTML =
+    chipsHTML(S.members.map(m => ({ id: m.id, label: m.name })), UI.settlePayer);
+  document.getElementById("settleFullBtn").classList.toggle("active", UI.settleMode === "full");
+  document.getElementById("settleCustomBtn").classList.toggle("active", UI.settleMode !== "full");
+  document.getElementById("settleCustomRow").hidden = UI.settleMode === "full";
+  const sc = document.getElementById("settleCurrency");
+  if (sc.value !== UI.settleCurrency) sc.value = UI.settleCurrency;
+  const hint = document.getElementById("settleHint");
+  if (UI.settleDebtor) {
+    const d = S.members.find(m => m.id === UI.settleDebtor);
+    hint.textContent = `Долг ${d ? d.name : ""}: ${fmtBase(d ? -d.balance_base : 0)}`;
+  } else hint.textContent = "Выбери, чей долг закрывать.";
+
+  // --- link selects
+  const whoSel = document.getElementById("linkWho");
+  const payerSel = document.getElementById("linkPayer");
+  if (UI.linkWho === null || !S.members.some(m => m.id === UI.linkWho)) UI.linkWho = S.viewer.id;
+  whoSel.innerHTML = S.members.map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join("");
+  whoSel.value = UI.linkWho;
+  const who = S.members.find(m => m.id === UI.linkWho);
+  const candidates = S.members.filter(m => m.id !== UI.linkWho);
+  payerSel.innerHTML = `<option value="">Выбери плательщика…</option>` +
+    candidates.map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join("");
+  payerSel.value = UI.linkPayer || (who && who.link_payer ? String(who.link_payer) : "");
+  document.getElementById("linkOff").hidden = !(who && who.link_payer);
+  const links = S.members.filter(m => m.link_payer);
+  document.getElementById("linksList").innerHTML = links.length
+    ? links.map(m => `<div class="hint">🔗 ${esc(m.name)} платит через ${esc(memberName(m.link_payer))}</div>`).join("")
+    : `<div class="hint">Привязок пока нет</div>`;
+
+  // --- history
+  document.getElementById("historyList").innerHTML = (S.history || []).length
+    ? S.history.map(r => {
+        const when = new Date(r.created_at * 1000).toLocaleString("ru-RU",
+          { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+        if (r.kind === "settlement") {
+          return `<div class="hist-item">💸 <b>${esc(r.payer_name)}</b> закрыл(а) долг <b>${esc(r.debtor_name)}</b>: ${fmtBase(r.amount_base)}<div class="meta">${when}</div></div>`;
+        }
+        const approx = r.currency !== cur() ? ` ≈ ${fmtBase(r.amount_base)}` : "";
+        return `<div class="hist-item">🛒 ${esc(r.title)} — <b>${fmtMinor(r.amount_minor, r.currency)}</b>${approx}<div class="meta">платил(а) ${esc(r.payer_name)} · ${when}</div></div>`;
+      }).join("")
+    : `<div class="hint">Пока пусто</div>`;
+}
+
+function parseAmount(v) {
+  v = String(v || "").trim().replace(/\s/g, "").replace(",", ".");
+  if (!/^\d+(\.\d{1,2})?$/.test(v)) return null;
+  const n = parseFloat(v);
+  return n > 0 ? v : null;
+}
+
+// ---- wiring
+bindChips("expCurrChips", id => { UI.expCurrency = id; render(); });
+bindChips("expPayerChips", id => { UI.expPayer = +id; render(); });
+bindChips("dispCurrChips", async id => {
+  try { await api("/api/currency", "POST", { chat_id: +CHAT_ID, code: id }); UI.expCurrency = id; UI.settleCurrency = id; await load(); }
+  catch (e) { toast(e.message, false); }
+});
+bindChips("debtorChips", id => { UI.settleDebtor = +id; render(); });
+bindChips("settlePayerChips", id => { UI.settlePayer = +id; render(); });
+
+document.querySelectorAll(".tabbtn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tabbtn").forEach(b => b.classList.toggle("active", b === btn));
+    ["home", "balances", "debts", "history"].forEach(t =>
+      document.getElementById("tab-" + t).hidden = t !== btn.dataset.tab);
+  });
+});
+
+document.getElementById("joinBtn").addEventListener("click", async () => {
+  try {
+    const chatTitle = tg && tg.initDataUnsafe && tg.initDataUnsafe.chat
+      ? tg.initDataUnsafe.chat.title : undefined;
+    await api("/api/join", "POST", { chat_id: +CHAT_ID, chat_title: chatTitle });
+    toast("✅ Ты в банке");
+    await load();
+  } catch (e) { toast(e.message, false); }
+});
+
+document.getElementById("expSubmit").addEventListener("click", async () => {
+  const title = document.getElementById("expTitle").value.trim();
+  const amount = parseAmount(document.getElementById("expAmount").value);
+  if (!title) return toast("Укажи товар", false);
+  if (!amount) return toast("Укажи сумму, например 120,00", false);
+  const btn = document.getElementById("expSubmit");
+  btn.disabled = true;
+  try {
+    await api("/api/expense", "POST", {
+      chat_id: +CHAT_ID, title, amount, currency: UI.expCurrency, payer_id: UI.expPayer
+    });
+    document.getElementById("expTitle").value = "";
+    document.getElementById("expAmount").value = "";
+    toast("✅ Трата добавлена");
+    await load();
+  } catch (e) { toast(e.message, false); }
+  btn.disabled = false;
+});
+
+document.getElementById("settleFullBtn").addEventListener("click", () => { UI.settleMode = "full"; render(); });
+document.getElementById("settleCustomBtn").addEventListener("click", () => { UI.settleMode = "custom"; render(); });
+document.getElementById("settleCurrency").addEventListener("change", e => { UI.settleCurrency = e.target.value; });
+document.getElementById("settleSubmit").addEventListener("click", async () => {
+  if (!UI.settleDebtor) return toast("Выбери, чей долг закрывать", false);
+  const body = { chat_id: +CHAT_ID, debtor_id: UI.settleDebtor, payer_id: UI.settlePayer, full: UI.settleMode === "full" };
+  if (UI.settleMode !== "full") {
+    const amount = parseAmount(document.getElementById("settleAmount").value);
+    if (!amount) return toast("Укажи сумму", false);
+    body.amount = amount; body.currency = UI.settleCurrency;
+  }
+  const btn = document.getElementById("settleSubmit");
+  btn.disabled = true;
+  try {
+    await api("/api/settle", "POST", body);
+    document.getElementById("settleAmount").value = "";
+    toast("✅ Долг закрыт");
+    await load();
+  } catch (e) { toast(e.message, false); }
+  btn.disabled = false;
+});
+
+document.getElementById("linkWho").addEventListener("change", e => {
+  UI.linkWho = +e.target.value; UI.linkPayer = "";
+  const who = S.members.find(m => m.id === UI.linkWho);
+  if (who && who.link_payer) UI.linkPayer = String(who.link_payer);
+  render();
+});
+document.getElementById("linkPayer").addEventListener("change", e => { UI.linkPayer = e.target.value; });
+document.getElementById("linkSave").addEventListener("click", async () => {
+  const payer = document.getElementById("linkPayer").value;
+  if (!payer) return toast("Выбери, кто будет платить", false);
+  try {
+    await api("/api/link", "POST", { chat_id: +CHAT_ID, who_id: UI.linkWho, payer_id: +payer });
+    toast("🔗 Привязка сохранена");
+    await load();
+  } catch (e) { toast(e.message, false); }
+});
+document.getElementById("linkOff").addEventListener("click", async () => {
+  try {
+    await api("/api/link", "POST", { chat_id: +CHAT_ID, who_id: UI.linkWho, payer_id: null });
+    UI.linkPayer = "";
+    toast("Привязка снята");
+    await load();
+  } catch (e) { toast(e.message, false); }
+});
+
+document.getElementById("leaveBtn").addEventListener("click", async () => {
+  const ask = (tg && tg.showConfirm)
+    ? cb => tg.showConfirm("Выйти из банка?", ok => cb(!!ok))
+    : cb => cb(window.confirm("Выйти из банка?"));
+  ask(async ok => {
+    if (!ok) return;
+    try { await api("/api/leave", "POST", { chat_id: +CHAT_ID }); await load(); }
+    catch (e) { toast(e.message, false); }
+  });
+});
+
+load().catch(e => {
+  document.getElementById("loading").hidden = true;
+  const box = document.getElementById("errorBox");
+  box.hidden = false;
+  box.textContent = "⚠️ " + e.message;
+});
+</script>
+</body>
+</html>
