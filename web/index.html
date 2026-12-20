@@ -751,6 +751,15 @@
         <button type="button" class="btn ghost" id="remindBtn">🔔 Напомнить</button>
         <button type="button" class="btn ghost" id="settleAllBtn">🧹 Закрыть все</button>
       </div>
+      <div class="field" style="margin-top:16px">
+        <span class="field-label">Тон напоминаний</span>
+        <div class="chips" id="remindStyleChips">
+          <button type="button" class="chip" data-remind-style="default">🙂 Обычные</button>
+          <button type="button" class="chip" data-remind-style="rofl">🤬 Рофлан-едишн</button>
+          <button type="button" class="chip" data-remind-style="soprano">🕴 Сопрано-едишн</button>
+        </div>
+        <div class="hint" id="remindStyleHint"></div>
+      </div>
     </div>
 
     <div class="card">
@@ -1815,6 +1824,15 @@ function render() {
   const debtor = S.members.find(m => m.id === UI.settleDebtor);
   $("settleSubmit").disabled = !debtor;
   $("remindBtn").disabled = debtors.length === 0;
+  const rStyle = (S && S.reminder_style) || "default";
+  [...document.querySelectorAll("#remindStyleChips [data-remind-style]")].forEach(b => {
+    b.classList.toggle("active", b.dataset.remindStyle === rStyle);
+  });
+  $("remindStyleHint").textContent = rStyle === "rofl"
+    ? "Маты, наглость и коллекторский вайб. Бот может перегнуть — это фича."
+    : rStyle === "soprano"
+      ? "Мафиозная семья, дон, консильери и разговор по-семейному в духе Нью-Джерси."
+      : "Коротко, по-доброму, с лёгкой иронией.";
   $("settleAllBtn").disabled = !(S.transfers || []).length;
   $("settleAllBtn2").hidden = !(S.transfers || []).length;
   if (!debtor) {
@@ -2401,6 +2419,21 @@ function settleAllConfirm() {
       })();
     }, "Закрыть все");
 }
+$("remindStyleChips").addEventListener("click", async e => {
+  const b = e.target.closest("[data-remind-style]");
+  if (!b) return;
+  const style = b.dataset.remindStyle;
+  if (style === ((S && S.reminder_style) || "default")) return;
+  try {
+    await api("/api/reminder_style", "POST", { chat_id: +CHAT_ID, style });
+    toast(style === "rofl" ? "Стиль: 🤬 Рофлан-едишн"
+      : style === "soprano" ? "Стиль: 🕴 Сопрано-едишн"
+      : "Стиль: 🙂 Обычные");
+    await load();
+  } catch (err) {
+    toast(err.message, false);
+  }
+});
 $("remindBtn").addEventListener("click", sendReminder);
 $("settleAllBtn").addEventListener("click", settleAllConfirm);
 $("settleAllBtn2").addEventListener("click", settleAllConfirm);

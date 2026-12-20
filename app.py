@@ -290,6 +290,7 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
         "max_members": st.max_members,
         "rates": rates,
         "rates_updated_at": st.get_rates_fetched_at(),
+        "reminder_style": st.get_reminder_style(chat_id),
         "is_member": member is not None,
     }
     if not member:
@@ -650,14 +651,19 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             raise ApiError(400, "Долгов нет — напоминать некому 🎉")
         currency = (st.get_member(chat_id, user_id) or {}).get("currency") or "USD"
         rates = await _rates(st)
+        style = st.get_reminder_style(chat_id)
         seed = f"{chat_id}:{int(time.time() // 86400)}"
         lines = []
         for m in debtors:
             total = format_money(from_base_cents(-balances[m["user_id"]], currency, rates), currency)
-            lines.append(extras.nudge_line(seed + ":" + str(m["user_id"])).format(
+            lines.append(extras.nudge_line(seed + ":" + str(m["user_id"]), style=style).format(
                 name=esc(_label(m)), total=total))
-        await _notify(chat_id, "\n".join(lines))
-        return {"ok": True, "reminded": len(debtors)}
+        text = "\n".join(lines)
+        header = extras.remind_header(style)
+        if header:
+            text = header + "\n\n" + text
+        await _notify(chat_id, text)
+        return {"ok": True, "reminded": len(debtors), "style": style}
 
     if action == "template_add":
         title = str(body.get("title") or "").strip()[:120]
@@ -770,6 +776,18 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             raise ApiError(400, "Неподдерживаемая валюта")
         st.set_currency(chat_id, user_id, code)
         return {"ok": True}
+
+    if action == "reminder_style":
+        raw = str(body.get("style") or body.get("value") or "").strip().lower()
+        if raw not in ("default", "rofl", "рофл", "рофлан", "рофлан-едишн",
+                       "рофлан едишн", "рофлан-эдишн", "рофлан эдишн",
+                       "roflan", "rofl-edition", "soprano", "сопрано",
+                       "сопрано-едишн", "сопрано едишн", "сопрано-эдишн",
+                       "сопрано эдишн", "sopranos", "soprano-edition"):
+            raise ApiError(400, "Стиль напоминаний: default, rofl или soprano")
+        style = extras.normalize_reminder_style(raw)
+        st.set_reminder_style(chat_id, style)
+        return {"ok": True, "reminder_style": style}
 
     if action == "leave":
         if st.balances(chat_id).get(user_id, 0) != 0:
@@ -965,6 +983,11 @@ async def api_settle_all(request: Request):
 @app.post("/api/remind")
 async def api_remind(request: Request):
     return await _api_action(request, "remind")
+
+
+@app.post("/api/reminder_style")
+async def api_reminder_style(request: Request):
+    return await _api_action(request, "reminder_style")
 
 
 @app.post("/api/receipt")

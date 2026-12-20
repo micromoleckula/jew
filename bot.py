@@ -213,9 +213,10 @@ def menu_keyboard(is_member: bool, currency: str, chat_id=None):
         ])
         rows.append([
             InlineKeyboardButton("🔔 Напомнить", callback_data="remind"),
-            InlineKeyboardButton(f"🌍 Валюта: {currency}", callback_data="view:currency"),
+            InlineKeyboardButton("🎭 Стиль", callback_data="view:remind_style"),
         ])
         rows.append([
+            InlineKeyboardButton(f"🌍 Валюта: {currency}", callback_data="view:currency"),
             InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
         ])
     else:
@@ -929,12 +930,50 @@ INSTRUCTION_TEXT = (
     "Любую свою запись можно изменить («✏️ Изменить»: название, сумма, категория, участник, "
     "заметка, чек) или удалить («🗑 Удалить»); после удаления 24 часа доступна «♻️ Корзина». "
     "«📤 CSV» пришлёт историю файлом, «📊 Итоги» покажет траты месяца по категориям. "
-    "🔔 Напомнить — смешное, но вежливое напоминание должникам в чат. "
+    "🔔 Напомнить — напоминание должникам в чат; «🎭 Стиль» переключает обычный тон, "
+    "«Рофлан-едишн» (маты и коллекторский вайб) и «Сопрано-едишн» (семья, дон и "
+    "разговор по-семейному). "
     "⚡ Шаблоны — быстрые траты в один тап. 👥 Участники — состав и кнопка выхода "
     "(выйти можно только при нулевом балансе). Команды: /balance, /stats, /join, /help.\n\n"
     "⚙️ Если бот не видит твой ответ на запрос суммы — отвечай <b>реплаем</b> на сообщение бота "
     "или отключи прайваси у @BotFather (/setprivacy → Disable)."
 )
+
+
+def render_reminder_style(st: Store, chat_id: int, viewer_id: int, flash: str = None):
+    current = st.get_reminder_style(chat_id)
+    lines = ["🎭 <b>Стиль напоминаний</b>", ""]
+    if flash:
+        lines.extend([flash, ""])
+    lines.extend([
+        "Выбери, каким тоном банк напоминает о долгах, регулярных платежах "
+        "и присылает недельную сводку.",
+        "",
+        "🙂 <b>Обычные</b> — коротко, по-доброму, с лёгкой иронией.",
+        "🤬 <b>Рофлан-едишн</b> — маты, наглость, коллекторский вайб и полная хуйня. "
+        "На свой страх и риск.",
+        "🕴 <b>Сопрано-едишн</b> — мафиозная семья, дон, консильери и разговор "
+        "по-семейному в лучших традициях Нью-Джерси.",
+        "",
+        "Сейчас: <b>%s</b>" % ({
+            "rofl": "🤬 Рофлан-едишн",
+            "soprano": "🕴 Сопрано-едишн",
+        }.get(current, "🙂 Обычные")),
+    ])
+
+    def mark(style, label):
+        return ("✅ " if style == current else "") + label
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            mark("default", "🙂 Обычные"), callback_data="remind_style:default")],
+        [InlineKeyboardButton(
+            mark("rofl", "🤬 Рофлан-едишн"), callback_data="remind_style:rofl")],
+        [InlineKeyboardButton(
+            mark("soprano", "🕴 Сопрано-едишн"), callback_data="remind_style:soprano")],
+        [InlineKeyboardButton("↩️ Меню", callback_data="menu")],
+    ])
+    return "\n".join(lines), kb
 
 
 def render_instruction():
@@ -2040,6 +2079,8 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             text, kb = render_instruction()
         elif screen == "stats":
             text, kb = render_stats(st, chat_id, user_id, rates)
+        elif screen == "remind_style":
+            text, kb = render_reminder_style(st, chat_id, user_id)
         else:
             text, kb = render_main(st, chat_id, user_id, rates)
         await edit_message(query, text, kb)
@@ -2188,6 +2229,26 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await edit_message(query, text, kb)
         return
 
+    if data.startswith("remind_style:"):
+        raw = data.split(":", 1)[1].strip().lower()
+        if raw not in ("default", "rofl", "рофл", "рофлан", "рофлан-едишн",
+                       "рофлан едишн", "рофлан-эдишн", "рофлан эдишн",
+                       "roflan", "rofl-edition", "soprano", "сопрано",
+                       "сопрано-едишн", "сопрано едишн", "сопрано-эдишн",
+                       "сопрано эдишн", "sopranos", "soprano-edition"):
+            await alert("Неизвестный стиль напоминаний.")
+            return
+        style = extras.normalize_reminder_style(raw)
+        st.set_reminder_style(chat_id, style)
+        flashed = "✅ Стиль: " + {
+            "rofl": "🤬 Рофлан-едишн",
+            "soprano": "🕴 Сопрано-едишн",
+        }.get(style, "🙂 Обычные")
+        text, kb = render_reminder_style(st, chat_id, user_id, flash=flashed)
+        await edit_message(query, text, kb)
+        await query.answer("Стиль сохранён")
+        return
+
     if data == "remind":
         balances = st.balances(chat_id)
         members = st.list_members(chat_id)
@@ -2195,16 +2256,21 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not debtors:
             await alert("Долгов нет — напоминать некому 🎉")
             return
+        style = st.get_reminder_style(chat_id)
         seed = f"{chat_id}:{int(time.time() // 86400)}"
         lines = []
         for m in debtors:
             code = m.get("currency") or "USD"
             total = fmt_in(-balances[m["user_id"]], code, rates)
-            lines.append(extras.nudge_line(seed + ":" + str(m["user_id"])).format(
+            lines.append(extras.nudge_line(seed + ":" + str(m["user_id"]), style=style).format(
                 name=esc(member_label(m)), total=total))
+        text = "\n".join(lines)
+        header = extras.remind_header(style)
+        if header:
+            text = header + "\n\n" + text
         try:
             await ctx.application.bot.send_message(
-                chat_id=chat_id, text="\n".join(lines), parse_mode="HTML")
+                chat_id=chat_id, text=text, parse_mode="HTML")
             await query.answer("🔔 Напоминание отправлено в чат")
         except Exception:
             log.exception("remind failed")
@@ -2878,6 +2944,7 @@ async def run_housekeeping(app, now=None, force: bool = False, force_digest: boo
         chat_id = bank["chat_id"]
         title = bank.get("title") or "Общий банк"
         try:
+            style = st.get_reminder_style(chat_id)
             result["purged"] += int(st.purge_old_deleted(chat_id) or 0)
             for rec in st.list_recurring(chat_id):
                 if rec.get("last_run_ym") == ym:
@@ -2890,7 +2957,8 @@ async def run_housekeeping(app, now=None, force: bool = False, force_digest: boo
                     continue
                 if not st.list_members(chat_id):
                     continue
-                line = extras.recurring_line(f"{chat_id}:{rec['id']}:{ym}").format(
+                line = extras.recurring_line(
+                    f"{chat_id}:{rec['id']}:{ym}", style=style).format(
                     title=esc(rec["title"]),
                     amount=format_money(int(rec["amount_minor"]), rec["currency"]))
                 kb = InlineKeyboardMarkup([[
@@ -2923,20 +2991,27 @@ async def run_housekeeping(app, now=None, force: bool = False, force_digest: boo
                         week = st.expenses_since(chat_id, ts - 7 * 86400)
                         week_total = sum(int(r["amount_base"]) for r in week)
                         if debtors or week_total:
+                            digest_seed = f"{chat_id}:{ym}:{ts // 86400}"
                             lines = [extras.digest_head(
-                                f"{chat_id}:{ym}:{ts // 86400}").format(bank=esc(title))]
+                                digest_seed, style=style).format(bank=esc(title))]
                             if week_total:
                                 lines.append(
                                     f"💸 За неделю потрачено: <b>{format_money(week_total, 'USD')}</b>")
                             if debtors:
                                 lines.append("")
-                                lines.append("Долги:")
+                                if style == "rofl":
+                                    lines.append("💀 Должники:")
+                                elif style == "soprano":
+                                    lines.append("🕴 Должники перед семьёй:")
+                                else:
+                                    lines.append("Долги:")
                                 for m in debtors:
                                     code = m.get("currency") or "USD"
                                     total = fmt_in(-balances[m["user_id"]], code, rates)
                                     lines.append(f"• {esc(member_label(m))} — <b>{total}</b>")
                             else:
-                                lines.append("Долгов нет — все в расчёте 🎉")
+                                lines.append(extras.digest_clear_line(
+                                    digest_seed, style=style))
                             await app.bot.send_message(
                                 chat_id=chat_id, text="\n".join(lines), parse_mode="HTML")
                             result["digests"] += 1

@@ -1276,6 +1276,16 @@ class Store:
                 )
             self._commit()
 
+    def get_reminder_style(self, chat_id: int) -> str:
+        value = self.get_meta(f"reminder_style:{int(chat_id)}")
+        return value if value in ("default", "rofl", "soprano") else "default"
+
+    def set_reminder_style(self, chat_id: int, style: str):
+        self.set_meta(
+            f"reminder_style:{int(chat_id)}",
+            style if style in ("default", "rofl", "soprano") else "default",
+        )
+
 
 def simplify_debts(balances: dict):
     """Greedy minimal transfers: [(debtor, creditor, cents), ...]."""
