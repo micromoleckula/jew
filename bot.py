@@ -10,11 +10,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
+import io
 import logging
 import os
 import time
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 from telegram import (
     BotCommand,
@@ -35,14 +38,17 @@ from telegram.ext import (
 
 from money import (
     CURRENCIES,
+    FALLBACK_RATES,
     RatesUnavailable,
     format_money,
     format_signed,
     from_base_cents,
     parse_expense_text,
     parse_simple_amount,
+    parse_to_minor,
     to_base_cents,
 )
+import extras
 from store import BankFullError, Store, simplify_debts
 
 logging.basicConfig(
@@ -179,7 +185,7 @@ async def get_rates(ctx: ContextTypes.DEFAULT_TYPE, required: bool = False):
             return cached
         if required:
             raise RatesUnavailable("rates unavailable")
-        return {"USD": 1.0, "EUR": 0.92, "GEL": 2.7, "UAH": 41.0}
+        return dict(FALLBACK_RATES)
 
 
 def menu_keyboard(is_member: bool, currency: str, chat_id=None):
@@ -202,7 +208,14 @@ def menu_keyboard(is_member: bool, currency: str, chat_id=None):
             InlineKeyboardButton("👥 Участники", callback_data="view:members"),
         ])
         rows.append([
+            InlineKeyboardButton("⚡ Шаблоны", callback_data="tpl:list"),
+            InlineKeyboardButton("🔁 Регулярные", callback_data="rec:list"),
+        ])
+        rows.append([
+            InlineKeyboardButton("🔔 Напомнить", callback_data="remind"),
             InlineKeyboardButton(f"🌍 Валюта: {currency}", callback_data="view:currency"),
+        ])
+        rows.append([
             InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
         ])
     else:
@@ -289,8 +302,12 @@ def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
                 f"• {esc(name_of(names, debtor))} → {esc(name_of(names, creditor))}: "
                 f"{fmt_in(cents, currency, rates)}"
             )
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Меню", callback_data="menu")]])
-    return "\n".join(lines), kb
+    rows = [[InlineKeyboardButton("📊 Итоги месяца", callback_data="view:stats")]]
+    if transfers:
+        rows.append([InlineKeyboardButton(
+            "🧹 Закрыть все долги", callback_data="settle_all")])
+    rows.append([InlineKeyboardButton("↩️ Меню", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
 def _entry_kind_text(r, names: dict) -> str:
@@ -301,16 +318,28 @@ def _entry_kind_text(r, names: dict) -> str:
     return f"трата «{r['title']}»"
 
 
-def render_history(st: Store, chat_id: int, viewer_id: int, offset: int, rates: dict):
+def _hist_cb(kind, offset: int) -> str:
+    return f"hist:{kind}:{offset}" if kind else f"view:history:{offset}"
+
+
+def render_history(st: Store, chat_id: int, viewer_id: int, offset: int, rates: dict,
+                   kind=None):
     currency = viewer_currency(st, chat_id, viewer_id)
     names = name_map(st, chat_id)
-    total = st.history_count(chat_id)
+    if kind:
+        total = st.history_filtered_count(chat_id, kind=kind)
+    else:
+        total = st.history_count(chat_id)
     if total and offset >= total:
         offset = ((total - 1) // HISTORY_PAGE) * HISTORY_PAGE
-    rows = st.history(chat_id, HISTORY_PAGE, offset)
+    if kind:
+        rows = st.history_filtered(chat_id, kind=kind, limit=HISTORY_PAGE, offset=offset)
+    else:
+        rows = st.history(chat_id, HISTORY_PAGE, offset)
     lines = [f"🧾 <b>История</b> <i>(суммы {currency})</i>", ""]
     if not rows:
-        lines.append("Пока пусто. Добавь первую трату кнопкой «➕ Добавить трату».")
+        lines.append("Пока пусто. Добавь первую трату кнопкой «➕ Добавить трату»." if not kind
+                     else "По этому фильтру пока ничего нет.")
     for r in rows:
         when = datetime.fromtimestamp(r["created_at"]).strftime("%d.%m %H:%M")
         base_usd = fmt_in(r["amount_base"], "USD", rates)
@@ -335,22 +364,44 @@ def render_history(st: Store, chat_id: int, viewer_id: int, offset: int, rates: 
             approx = ""
             if r["currency"] != currency:
                 approx = f" ≈ {fmt_in(r['amount_base'], currency, rates)}"
+            cat = extras.category_meta(r.get("category"))
+            note = f"\n   📝 {esc(r['note'])}" if r.get("note") else ""
             lines.append(
-                f"🛒 {esc(r['title'])} — <b>{original}</b>{approx}\n"
-                f"   платил(а) {esc(name_of(names, r['payer']))} · {when}"
+                f"{cat['emoji']} {esc(r['title'])} — <b>{original}</b>{approx}\n"
+                f"   платил(а) {esc(name_of(names, r['payer']))} · {when}{note}"
             )
     page = offset // HISTORY_PAGE
     pages = max(1, (total + HISTORY_PAGE - 1) // HISTORY_PAGE)
     lines.append(f"\nСтраница {page + 1}/{pages}")
     out_rows = []
+    filter_row = []
+    for code, label in ((None, "Все"), ("expense", "🛒 Траты"),
+                        ("debt", "📌 Долги"), ("settlement", "💸 Закрытия")):
+        mark = " ✅" if (kind or None) == code else ""
+        cb = "view:history:0" if code is None else f"hist:{code}:0"
+        filter_row.append(InlineKeyboardButton(label + mark, callback_data=cb))
+    out_rows.append(filter_row)
     if total:
-        out_rows.append([InlineKeyboardButton(
-            "🗑 Удалить запись", callback_data=f"del:list:{offset}")])
+        out_rows.append([
+            InlineKeyboardButton("🗑 Удалить", callback_data=f"del:list:{offset}"),
+            InlineKeyboardButton("✏️ Изменить", callback_data="edit:list:0"),
+        ])
+    out_rows.append([
+        InlineKeyboardButton("♻️ Корзина", callback_data="trash"),
+        InlineKeyboardButton("📤 CSV", callback_data="export"),
+        InlineKeyboardButton("⚡ Шаблоны", callback_data="tpl:list"),
+    ])
+    out_rows.append([
+        InlineKeyboardButton("📊 Итоги", callback_data="view:stats"),
+        InlineKeyboardButton("🔔 Напомнить", callback_data="remind"),
+    ])
     buttons = []
     if offset > 0:
-        buttons.append(InlineKeyboardButton("⬅️ Раньше", callback_data=f"view:history:{offset - HISTORY_PAGE}"))
+        buttons.append(InlineKeyboardButton(
+            "⬅️ Раньше", callback_data=_hist_cb(kind, offset - HISTORY_PAGE)))
     if offset + HISTORY_PAGE < total:
-        buttons.append(InlineKeyboardButton("➡️ Позже", callback_data=f"view:history:{offset + HISTORY_PAGE}"))
+        buttons.append(InlineKeyboardButton(
+            "➡️ Позже", callback_data=_hist_cb(kind, offset + HISTORY_PAGE)))
     buttons.append(InlineKeyboardButton("↩️ Меню", callback_data="menu"))
     out_rows.append(buttons)
     return "\n".join(lines), InlineKeyboardMarkup(out_rows)
@@ -365,7 +416,8 @@ def render_history_delete_list(st: Store, chat_id: int, viewer_id: int, offset: 
     lines = [
         "🗑 <b>Удалить запись из истории</b>",
         "",
-        "Выбери запись — она исчезнет, а балансы пересчитаются автоматически.",
+        "Выбери запись — она исчезнет, а балансы пересчитаются автоматически. "
+        "Удалить можно только свои записи (кто добавил или платил); вернуть — 24 часа в корзине.",
         "",
     ]
     if not rows:
@@ -375,8 +427,9 @@ def render_history_delete_list(st: Store, chat_id: int, viewer_id: int, offset: 
         when = datetime.fromtimestamp(r["created_at"]).strftime("%d.%m")
         desc = _entry_kind_text(r, names)
         lines.append(f"• №{r['id']} · {esc(desc)} · {when}")
+        own = "" if st.can_modify(r, viewer_id) else " 🔒"
         buttons.append([InlineKeyboardButton(
-            short(f"🗑 №{r['id']} · {desc}", 56),
+            short(f"🗑 №{r['id']} · {desc}{own}", 56),
             callback_data=f"del:confirm:{r['id']}:{offset}")])
     nav = []
     if offset > 0:
@@ -406,13 +459,354 @@ def render_history_delete_confirm(st: Store, chat_id: int, viewer_id: int,
     text = (
         f"🗑 <b>Удалить запись №{r['id']}</b>\n\n"
         f"{esc(desc)}\n\n"
-        f"⚠️ {warn} Действие нельзя отменить."
+        f"⚠️ {warn} Само удаление нельзя отменить, но 24 часа запись можно вернуть из корзины."
     )
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("🗑 Да, удалить", callback_data=f"del:yes:{r['id']}:{offset}"),
         InlineKeyboardButton("↩️ Отмена", callback_data=f"del:list:{offset}"),
     ]])
     return text, kb
+
+
+def render_trash(st: Store, chat_id: int, viewer_id: int, rates: dict):
+    names = name_map(st, chat_id)
+    rows = st.list_deleted(chat_id)
+    lines = [
+        "♻️ <b>Корзина</b>",
+        "",
+        "Удалённые записи можно вернуть в течение 24 часов.",
+        "",
+    ]
+    if not rows:
+        lines.append("Корзина пуста.")
+    buttons = []
+    for r in rows:
+        when = datetime.fromtimestamp(r["created_at"]).strftime("%d.%m")
+        desc = _entry_kind_text(r, names)
+        lines.append(f"• №{r['id']} · {esc(desc)} · {when}")
+        buttons.append([InlineKeyboardButton(
+            short(f"↩️ Вернуть №{r['id']} · {desc}", 56),
+            callback_data=f"restore:{r['id']}")])
+    buttons.append([
+        InlineKeyboardButton("🧾 История", callback_data="view:history:0"),
+        InlineKeyboardButton("↩️ Меню", callback_data="menu"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def render_stats(st: Store, chat_id: int, viewer_id: int, rates: dict):
+    currency = viewer_currency(st, chat_id, viewer_id)
+    names = name_map(st, chat_id)
+    stats = st.stats(chat_id)
+    lines = [
+        f"📊 <b>Итоги месяца · {stats['ym']}</b>",
+        "",
+        f"Потрачено: <b>{fmt_in(stats['spent_base'], currency, rates)}</b>"
+        f" · операций: {stats['count']}",
+    ]
+    if stats["by_category"]:
+        lines.append("")
+        lines.append("🏷 <b>По категориям</b>")
+        for item in stats["by_category"]:
+            meta = extras.category_meta(item["category"])
+            lines.append(
+                f"• {meta['emoji']} {meta['label']}: "
+                f"{fmt_in(item['amount_base'], currency, rates)}")
+    if stats["by_payer"]:
+        lines.append("")
+        lines.append("👤 <b>Кто больше платил</b>")
+        for item in stats["by_payer"][:5]:
+            lines.append(
+                f"• {esc(name_of(names, item['user_id']))}: "
+                f"{fmt_in(item['paid_base'], currency, rates)}")
+    if not stats["count"]:
+        lines.append("")
+        lines.append("В этом месяце трат ещё нет — начни с вкладки «Траты».")
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("💰 Балансы", callback_data="view:balances"),
+        InlineKeyboardButton("↩️ Меню", callback_data="menu"),
+    ]])
+    return "\n".join(lines), kb
+
+
+def render_templates(st: Store, chat_id: int, viewer_id: int, rates: dict):
+    rows = st.list_templates(chat_id, viewer_id)
+    currency = viewer_currency(st, chat_id, viewer_id)
+    lines = [
+        "⚡ <b>Быстрые траты</b>",
+        "",
+        "Шаблоны сохраняются кнопкой «⭐ В шаблоны» при подтверждении траты. "
+        "Нажми на шаблон — сразу откроется подтверждение.",
+        "",
+    ]
+    buttons = []
+    if not rows:
+        lines.append("Пока шаблонов нет.")
+    for r in rows:
+        amount = format_money(r["amount_minor"], r["currency"])
+        meta = extras.category_meta(r.get("category"))
+        lines.append(f"• {meta['emoji']} {esc(r['title'])} — {amount}")
+        buttons.append([
+            InlineKeyboardButton(
+                short(f"⚡ {r['title']} · {amount}", 40),
+                callback_data=f"tpl:use:{r['id']}"),
+            InlineKeyboardButton("🗑", callback_data=f"tpl:del:{r['id']}"),
+        ])
+    buttons.append([
+        InlineKeyboardButton("➕ Добавить трату", callback_data="add"),
+        InlineKeyboardButton("↩️ Меню", callback_data="menu"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def render_recurring(st: Store, chat_id: int, viewer_id: int, rates: dict,
+                     flash: str = None):
+    rows = st.list_recurring(chat_id)
+    currency = viewer_currency(st, chat_id, viewer_id)
+    names = name_map(st, chat_id)
+    lines = ["🔁 <b>Регулярные платежи</b>", ""]
+    if flash:
+        lines.extend([flash, ""])
+    lines.append(
+        "Бот напомнит в чате в выбранный день месяца — в напоминании будут "
+        "кнопки «✅ Добавить» и «Пропустить». Напоминание приходит один раз в месяц."
+    )
+    lines.append("")
+    buttons = []
+    if not rows:
+        lines.append("Пока регулярных платежей нет.")
+    for r in rows:
+        minor, code = int(r["amount_minor"]), r["currency"]
+        amount = format_money(minor, code)
+        if code != currency:
+            try:
+                total = to_base_cents(minor, code, rates)
+                amount += f" ≈ {fmt_in(total, currency, rates)}"
+            except Exception:
+                pass
+        meta = extras.category_meta(r.get("category"))
+        lines.append(
+            f"• {meta['emoji']} <b>{esc(r['title'])}</b> — {amount} · "
+            f"{int(r['day_of_month'])}-го числа · платит "
+            f"{esc(name_of(names, r.get('payer')))}")
+        buttons.append([InlineKeyboardButton(
+            short(f"🗑 {r['title']} · {int(r['day_of_month'])}-го", 44),
+            callback_data=f"rec:del:{r['id']}")])
+    buttons.append([InlineKeyboardButton("➕ Добавить платёж", callback_data="rec:new")])
+    buttons.append([InlineKeyboardButton("↩️ Меню", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def render_recurring_confirm(st: Store, chat_id: int, viewer_id: int,
+                             draft: dict, rates: dict):
+    currency = viewer_currency(st, chat_id, viewer_id)
+    names = name_map(st, chat_id)
+    minor, code = int(draft["amount_minor"]), draft["currency"]
+    amount = format_money(minor, code)
+    if code != currency:
+        try:
+            total = to_base_cents(minor, code, rates)
+            amount += f" ≈ {fmt_in(total, currency, rates)}"
+        except Exception:
+            pass
+    payer = draft.get("payer") or viewer_id
+    lines = [
+        "🔁 <b>Новый регулярный платёж</b>",
+        "",
+        f"Название: <b>{esc(draft.get('title', ''))}</b>",
+        f"Сумма: {amount}",
+        f"День месяца: <b>{int(draft.get('day_of_month', 1))}-е число</b>",
+        f"Платит: {esc(name_of(names, payer))}",
+        "",
+        "Сохранить платёж? Бот напомнит в чате в этот день.",
+    ]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Сохранить", callback_data="rec:create")],
+        [InlineKeyboardButton("❌ Отмена", callback_data="rec:cancel")],
+    ])
+    return "\n".join(lines), kb
+
+
+def render_edit_list(st: Store, chat_id: int, viewer_id: int, offset: int, rates: dict):
+    names = name_map(st, chat_id)
+    rows = [r for r in st.all_entries(chat_id) if st.can_modify(r, viewer_id)]
+    total = len(rows)
+    if total and offset >= total:
+        offset = ((total - 1) // HISTORY_PAGE) * HISTORY_PAGE
+    page_rows = rows[offset:offset + HISTORY_PAGE]
+    lines = [
+        "✏️ <b>Изменить запись</b>",
+        "",
+        "Менять можно траты и долги, которые добавил ты или которые оплачивал(а) ты.",
+        "",
+    ]
+    buttons = []
+    if not page_rows:
+        lines.append("Пока нечего редактировать.")
+    for r in page_rows:
+        when = datetime.fromtimestamp(r["created_at"]).strftime("%d.%m")
+        desc = _entry_kind_text(r, names)
+        lines.append(f"• №{r['id']} · {esc(desc)} · {when}")
+        buttons.append([InlineKeyboardButton(
+            short(f"✏️ №{r['id']} · {desc}", 56),
+            callback_data=f"edit:open:{r['id']}:{offset}")])
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton("⬅️ Раньше", callback_data=f"edit:list:{offset - HISTORY_PAGE}"))
+    if offset + HISTORY_PAGE < total:
+        nav.append(InlineKeyboardButton("➡️ Позже", callback_data=f"edit:list:{offset + HISTORY_PAGE}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton("↩️ История", callback_data="view:history:0")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def render_entry_manage(st: Store, chat_id: int, viewer_id: int, entry_id: int,
+                        rates: dict, flash: str = ""):
+    r = st.get_entry(chat_id, entry_id)
+    names = name_map(st, chat_id)
+    if not r:
+        return "⚠️ Запись не найдена или удалена.", InlineKeyboardMarkup([[
+            InlineKeyboardButton("🧾 История", callback_data="view:history:0")]])
+    if not st.can_modify(r, viewer_id):
+        return ("🔒 Менять можно только свои записи (кто добавил или платил).",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🧾 История", callback_data="view:history:0")]]))
+    currency = viewer_currency(st, chat_id, viewer_id)
+    when = datetime.fromtimestamp(r["created_at"]).strftime("%d.%m.%Y %H:%M")
+    original = format_money(r["amount_minor"], r["currency"])
+    approx = ""
+    if r["currency"] != currency:
+        approx = f" ≈ {fmt_in(r['amount_base'], currency, rates)}"
+    lines = ["✏️ <b>Изменить запись №%s</b>" % r["id"]]
+    if flash:
+        lines += ["", flash]
+    lines.append("")
+    if r["kind"] == "expense":
+        cat = extras.category_meta(r.get("category"))
+        lines += [
+            f"🛒 <b>{esc(r['title'])}</b>",
+            f"💵 {original}{approx}",
+            f"🏷 {cat['emoji']} {cat['label']}",
+            f"👤 Платил(а): {esc(name_of(names, r['payer']))}",
+        ]
+    elif r["kind"] == "debt":
+        lines += [
+            f"📌 <b>{esc(r['title'] or 'Долг')}</b>",
+            f"💵 {original}{approx}",
+            f"👤 Должник: {esc(name_of(names, r['debtor']))}",
+            f"💰 Получатель: {esc(name_of(names, r['payer']))}",
+        ]
+    else:
+        lines += [
+            "💸 Закрытие долга",
+            f"💵 {original}{approx}",
+            f"👤 Платил(а): {esc(name_of(names, r['payer']))}",
+            f"🧑 Должник: {esc(name_of(names, r['debtor']))}",
+        ]
+    if r.get("note"):
+        lines.append(f"📝 {esc(r['note'])}")
+    if st.get_receipt(chat_id, entry_id):
+        lines.append("📎 Чек прикреплён")
+    lines.append(f"🕒 {when}")
+    rows = [
+        [InlineKeyboardButton("✏️ Название", callback_data=f"edit:title:{r['id']}"),
+         InlineKeyboardButton("💵 Сумма", callback_data=f"edit:amount:{r['id']}")],
+    ]
+    if r["kind"] == "expense":
+        rows.append([
+            InlineKeyboardButton("🏷 Категория", callback_data=f"edit:cat:{r['id']}"),
+            InlineKeyboardButton("📝 Заметка", callback_data=f"edit:note:{r['id']}"),
+        ])
+    else:
+        rows.append([InlineKeyboardButton("📝 Заметка", callback_data=f"edit:note:{r['id']}")])
+    if r["kind"] == "debt":
+        cat_row = [
+            InlineKeyboardButton("📌 Должник", callback_data=f"edit:debtor:{r['id']}"),
+            InlineKeyboardButton("💰 Получатель", callback_data=f"edit:payer:{r['id']}"),
+        ]
+    else:
+        cat_row = [
+            InlineKeyboardButton("👤 Плательщик", callback_data=f"edit:payer:{r['id']}"),
+        ]
+    rows.append(cat_row)
+    rec_row = [InlineKeyboardButton("📎 Прикрепить чек", callback_data=f"edit:receipt:{r['id']}")]
+    if st.get_receipt(chat_id, entry_id):
+        rec_row.append(InlineKeyboardButton("🗑 Убрать чек", callback_data=f"edit:receipt_off:{r['id']}"))
+    rows.append(rec_row)
+    rows.append([
+        InlineKeyboardButton("🗑 Удалить", callback_data=f"del:confirm:{r['id']}:0"),
+        InlineKeyboardButton("↩️ К истории", callback_data="view:history:0"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def render_entry_member_choice(st: Store, chat_id: int, viewer_id: int, entry_id: int,
+                               field: str, rates: dict):
+    r = st.get_entry(chat_id, entry_id)
+    if not r or not st.can_modify(r, viewer_id):
+        return "⚠️ Запись недоступна.", InlineKeyboardMarkup([[
+            InlineKeyboardButton("↩️ Назад", callback_data="view:history:0")]])
+    if r["kind"] == "settlement":
+        return "Закрытие долга менять нельзя.", InlineKeyboardMarkup([[
+            InlineKeyboardButton("↩️ Назад", callback_data=f"edit:open:{entry_id}:0")]])
+    if field == "debtor" and r["kind"] != "debt":
+        return "У траты нет должника.", InlineKeyboardMarkup([[
+            InlineKeyboardButton("↩️ Назад", callback_data=f"edit:open:{entry_id}:0")]])
+    members = st.list_members(chat_id)
+    current = r["debtor"] if field == "debtor" else r["payer"]
+    title = "Кто должен" if field == "debtor" else ("Кто получает" if r["kind"] == "debt" else "Кто платил(а)")
+    lines = [f"👤 <b>{title}</b>", "", f"Запись №{entry_id}"]
+    rows = []
+    row = []
+    for m in members:
+        mark = " ✅" if m["user_id"] == current else ""
+        cb = f"edit:set{'debtor' if field == 'debtor' else 'payer'}:{entry_id}:{m['user_id']}"
+        row.append(InlineKeyboardButton(
+            f"{short(member_label(m), 14)}{mark}", callback_data=cb))
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("↩️ Назад", callback_data=f"edit:open:{entry_id}:0")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def render_entry_categories(entry_id: int, active: str):
+    rows = []
+    row = []
+    for code, meta in extras.CATEGORIES.items():
+        mark = " ✅" if code == active else ""
+        row.append(InlineKeyboardButton(
+            f"{meta['emoji']} {meta['label']}{mark}",
+            callback_data=f"edit:setcat:{entry_id}:{code}"))
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("↩️ Назад", callback_data=f"edit:open:{entry_id}:0")])
+    return "🏷 <b>Категория</b>\n\nВыбери новую категорию:", InlineKeyboardMarkup(rows)
+
+
+def render_settle_all_confirm(st: Store, chat_id: int, viewer_id: int, rates: dict):
+    currency = viewer_currency(st, chat_id, viewer_id)
+    balances = st.balances(chat_id)
+    names = name_map(st, chat_id)
+    transfers = simplify_debts(balances)
+    lines = [
+        "🧹 <b>Закрыть все долги</b>",
+        "",
+        "Все долги в банке будут погашены от имени их должников, балансы станут нулевыми:",
+        "",
+    ]
+    for d, c, cents in transfers:
+        lines.append(f"• {esc(name_of(names, d))} → {esc(name_of(names, c))}: "
+                     f"{fmt_in(cents, currency, rates)}")
+    lines += ["", "Продолжить?"]
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🧹 Да, закрыть все", callback_data="settle_all:yes"),
+        InlineKeyboardButton("↩️ Отмена", callback_data="view:balances"),
+    ]])
+    return "\n".join(lines), kb
 
 
 def render_debt_debtor(st: Store, chat_id: int, viewer_id: int, rates: dict):
@@ -511,7 +905,9 @@ INSTRUCTION_TEXT = (
     "<code>/jewish Продукты 120 GEL</code>\n"
     "Формат: товар + сумма + валюта — <code>Такси 45$</code>, <code>Ужин 300 грн</code>, "
     "<code>Coffee $12.50</code>. Потом проверь карточку, при необходимости смени, кто платил, "
-    "и нажми «✅ Добавить». Сумма поделится поровну между всеми участниками.\n\n"
+    "и нажми «✅ Добавить». Сумма делится поровну между всеми участниками — или на выбранных "
+    "(«👥 Делить не на всех») и неравными долями («⚖️ Неравные доли»). Категорию можно "
+    "выбрать в карточке, а удачную трату сохранить в «⭐ В шаблоны».\n\n"
     "<b>3. Валюта 🌍</b>\n"
     "Каждый выбирает свою валюту отображения (USD, EUR, GEL, UAH). Писать траты можно "
     "в любой из четырёх — курс зафиксируется в момент записи.\n\n"
@@ -520,7 +916,8 @@ INSTRUCTION_TEXT = (
     "кто кому переводит одной суммой.\n\n"
     "<b>5. Оплатить долг 💸</b>\n"
     "Можно погасить свой долг или закрыть долг другого человека (полностью или частично). "
-    "Чужой долг списывается как подарок — баланс плательщика не меняется.\n\n"
+    "Чужой долг списывается как подарок — баланс плательщика не меняется. "
+    "Кнопка «🧹 Закрыть все долги» в балансах гасит все долги разом.\n\n"
     "<b>📌 Повесить долг на участника</b>\n"
     "Кнопка «📌 Повесить долг»: выбери, кто должен и кому, и сумму — сумма ляжет "
     "только на выбранного человека, остальных это не коснётся.\n\n"
@@ -528,9 +925,13 @@ INSTRUCTION_TEXT = (
     "Привяжи участника к другому: доли привязанного автоматически платит его плательщик "
     "(«платит за двоих»).\n\n"
     "<b>Прочее</b>\n"
-    "🧾 История — последние траты и оплаты; любую запись можно удалить кнопкой "
-    "«🗑 Удалить запись» (балансы пересчитаются). 👥 Участники — состав и кнопка выхода "
-    "(выйти можно только при нулевом балансе). Команды: /balance, /join, /help.\n\n"
+    "🧾 История — последние траты и оплаты с фильтром «Все / Траты / Долги / Закрытия». "
+    "Любую свою запись можно изменить («✏️ Изменить»: название, сумма, категория, участник, "
+    "заметка, чек) или удалить («🗑 Удалить»); после удаления 24 часа доступна «♻️ Корзина». "
+    "«📤 CSV» пришлёт историю файлом, «📊 Итоги» покажет траты месяца по категориям. "
+    "🔔 Напомнить — смешное, но вежливое напоминание должникам в чат. "
+    "⚡ Шаблоны — быстрые траты в один тап. 👥 Участники — состав и кнопка выхода "
+    "(выйти можно только при нулевом балансе). Команды: /balance, /stats, /join, /help.\n\n"
     "⚙️ Если бот не видит твой ответ на запрос суммы — отвечай <b>реплаем</b> на сообщение бота "
     "или отключи прайваси у @BotFather (/setprivacy → Disable)."
 )
@@ -578,6 +979,8 @@ async def show_panel(ctx, chat_id: int, viewer_id: int, screen="main", offset=0)
         text, kb = render_currency(st, chat_id, viewer_id)
     elif screen == "instruction":
         text, kb = render_instruction()
+    elif screen == "stats":
+        text, kb = render_stats(st, chat_id, viewer_id, rates)
     else:
         text, kb = render_main(st, chat_id, viewer_id, rates)
     bot = ctx.application.bot
@@ -646,12 +1049,28 @@ def clear_state(st: Store, chat_id: int, user_id: int):
 
 
 # --------------------------------------------------------- expense drafting
+def _draft_order(st: Store, chat_id: int, draft: dict):
+    members = st.list_members(chat_id)
+    chosen = draft.get("participants")
+    if chosen is not None:
+        ids = {int(x) for x in chosen}
+        ordered = [m for m in members if m["user_id"] in ids]
+    else:
+        ordered = members
+    return ordered
+
+
 def render_expense_confirm(st: Store, chat_id: int, draft: dict, rates: dict, viewer_id: int):
     currency = viewer_currency(st, chat_id, viewer_id)
     members = st.list_members(chat_id)
     names = {m["user_id"]: member_label(m) for m in members}
+    by_id = {m["user_id"]: m for m in members}
     payer_id = draft["payer"]
     original = format_money(draft["amount_minor"], draft["currency"])
+    cat = extras.normalize_category(draft.get("category"))
+    cat_meta = extras.category_meta(cat)
+    mode = draft.get("split_mode") or "equal"
+    split_values = draft.get("split_values") or {}
     lines = [
         "🧾 <b>Подтверди трату</b>",
         "",
@@ -661,9 +1080,31 @@ def render_expense_confirm(st: Store, chat_id: int, draft: dict, rates: dict, vi
             if draft["currency"] != currency else ""
         ),
         f"👤 Платил(а): <b>{esc(name_of(names, payer_id))}</b>",
-        f"👥 Делим на {len(members)} чел. поровну"
-        + ("" if len(members) >= st.max_members else f" (сейчас в банке {len(members)})"),
+        f"🏷 Категория: {cat_meta['emoji']} {cat_meta['label']}",
     ]
+    if mode in ("exact", "weights") and split_values:
+        parts = []
+        for raw_uid, val in split_values.items():
+            uid = int(raw_uid)
+            if uid not in by_id:
+                continue
+            if mode == "exact":
+                shown = format_money(int(val), draft["currency"])
+            else:
+                shown = str(val)
+            parts.append(f"{esc(short(member_label(by_id[uid]), 14))} — {shown}")
+        head = "⚖️ Своими суммами" if mode == "exact" else "⚖️ Долями"
+        lines.append(head + ": " + ", ".join(parts))
+    elif draft.get("participants") is not None:
+        chosen = [by_id[int(x)] for x in draft["participants"] if int(x) in by_id]
+        lines.append(
+            (f"👥 Делим на {len(chosen)}: " +
+             ", ".join(esc(member_label(m)) for m in chosen))
+            if chosen else "👥 Пока никто не выбран — открой «Делить не на всех»")
+    else:
+        lines.append(
+            f"👥 Делим на {len(members)} чел. поровну"
+            + ("" if len(members) >= st.max_members else f" (сейчас в банке {len(members)})"))
     linked = [m for m in members if m.get("link_payer")]
     if linked:
         notes = []
@@ -688,10 +1129,105 @@ def render_expense_confirm(st: Store, chat_id: int, draft: dict, rates: dict, vi
     if row:
         rows.append(row)
     rows.append([
+        InlineKeyboardButton("👥 Делить не на всех", callback_data="exp:parts"),
+        InlineKeyboardButton("⚖️ Неравные доли", callback_data="exp:shares"),
+    ])
+    rows.append([
+        InlineKeyboardButton(f"🏷 {cat_meta['emoji']} {cat_meta['label']}", callback_data="exp:cat"),
+        InlineKeyboardButton("⭐ В шаблоны", callback_data="exp:tpl"),
+    ])
+    rows.append([
         InlineKeyboardButton("✅ Добавить трату", callback_data="exp:confirm"),
         InlineKeyboardButton("❌ Отмена", callback_data="exp:cancel"),
     ])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def render_expense_categories(active: str):
+    rows = []
+    row = []
+    for code, meta in extras.CATEGORIES.items():
+        mark = " ✅" if code == active else ""
+        row.append(InlineKeyboardButton(
+            f"{meta['emoji']} {meta['label']}{mark}",
+            callback_data=f"exp:setcat:{code}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("↩️ Назад", callback_data="exp:back")])
+    return (
+        "🏷 <b>Категория траты</b>\n\nВыбери, к чему она относится — это нужно для итогов месяца.",
+        InlineKeyboardMarkup(rows))
+
+
+def render_expense_parts(st: Store, chat_id: int, draft: dict):
+    members = st.list_members(chat_id)
+    chosen = ({int(x) for x in draft["participants"]}
+              if draft.get("participants") is not None
+              else {m["user_id"] for m in members})
+    lines = [
+        "👥 <b>На кого делим</b>",
+        "",
+        "Отметь участников — сумма разделится поровну только между ними.",
+    ]
+    rows = []
+    row = []
+    for m in members:
+        mark = " ✅" if m["user_id"] in chosen else " ⬜"
+        row.append(InlineKeyboardButton(
+            f"{short(member_label(m), 12)}{mark}",
+            callback_data=f"exp:part:{m['user_id']}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        InlineKeyboardButton("👥 Все участники", callback_data="exp:parts:all"),
+        InlineKeyboardButton("✅ Готово", callback_data="exp:parts:done"),
+    ])
+    rows.append([InlineKeyboardButton("↩️ Назад", callback_data="exp:back")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def render_expense_shares_mode(st: Store, chat_id: int, draft: dict):
+    text = (
+        "⚖️ <b>Неравные доли</b>\n\n"
+        "Как делим сумму?\n"
+        "• <b>Суммами</b> — например 500, 300, 200 (в валюте траты).\n"
+        "• <b>Долями</b> — например 2, 1, 1 (больше число — больше доля)."
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("💵 Суммами", callback_data="exp:sharemode:exact")],
+        [InlineKeyboardButton("⚖️ Долями", callback_data="exp:sharemode:weights")],
+        [InlineKeyboardButton("↩️ Назад", callback_data="exp:back")],
+    ])
+    return text, kb
+
+
+def render_expense_shares_prompt(st: Store, chat_id: int, draft: dict, mode: str):
+    members = _draft_order(st, chat_id, draft)
+    lines = ["⚖️ <b>Неравные доли</b>", "", "Участники по порядку:"]
+    for i, m in enumerate(members, 1):
+        lines.append(f"{i}. {esc(member_label(m))}")
+    if mode == "exact":
+        lines += [
+            "",
+            f"Напиши через запятую суммы в {draft['currency']} для каждого, "
+            f"например: <code>500, 300, 200</code>.\n"
+            f"Сумма должна совпасть с {format_money(draft['amount_minor'], draft['currency'])}.",
+        ]
+    else:
+        lines += [
+            "",
+            "Напиши через запятую доли, например: <code>2, 1, 1</code>.\n"
+            "Можно 0 — тогда с этого участника ничего не делим.",
+        ]
+    lines += ["", "💡 Ответь <b>реплаем</b> на это сообщение."]
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Отмена", callback_data="exp:cancel")]])
+    return "\n".join(lines), kb
 
 
 async def build_expense_draft(ctx, chat_id, user_id, text):
@@ -713,6 +1249,7 @@ async def build_expense_draft(ctx, chat_id, user_id, text):
         "amount_base": to_base_cents(minor, code, rates),
         "payer": payer,
         "added_by": user_id,
+        "category": extras.guess_category(title),
     }
     return draft, rates
 
@@ -945,6 +1482,12 @@ async def cmd_balance(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await show_panel(ctx, chat.id, update.effective_user.id, "balances")
 
 
+async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    store(ctx).ensure_bank(chat.id, chat.title)
+    await show_panel(ctx, chat.id, update.effective_user.id, "stats")
+
+
 async def cmd_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -966,6 +1509,20 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ------------------------------------------------------------------ text
+async def _edit_or_reply(ctx, message, prompt_id, chat_id: int, text: str, kb):
+    sent = False
+    if prompt_id:
+        try:
+            await ctx.application.bot.edit_message_text(
+                chat_id=chat_id, message_id=prompt_id, text=text,
+                reply_markup=kb, parse_mode="HTML")
+            sent = True
+        except BadRequest:
+            sent = False
+    if not sent:
+        await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     user = update.effective_user
@@ -1006,6 +1563,224 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 sent = False
         if not sent:
             await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    elif state.get("step") == "expense_shares":
+        draft = dict(state.get("draft") or {})
+        mode = draft.get("split_mode") or "exact"
+        members = _draft_order(st, chat.id, draft)
+        tokens = [x.strip() for x in message.text.replace(";", ",").split(",") if x.strip()]
+        if len(tokens) != len(members):
+            await message.reply_text(
+                f"⚠️ Нужно ровно {len(members)} значений через запятую — по одному на участника.")
+            return
+        split_values = {}
+        if mode == "exact":
+            total = 0
+            try:
+                for m, tok in zip(members, tokens):
+                    val = int(parse_to_minor(tok))
+                    if val <= 0:
+                        raise ValueError
+                    split_values[str(m["user_id"])] = val
+                    total += val
+            except Exception:
+                await message.reply_text(
+                    "⚠️ Не разобрал суммы. Пример: <code>500, 300, 200</code>",
+                    parse_mode="HTML")
+                return
+            if total != int(draft["amount_minor"]):
+                await message.reply_text(
+                    f"⚠️ Сумма долей {format_money(total, draft['currency'])} не равна "
+                    f"сумме траты {format_money(draft['amount_minor'], draft['currency'])}. "
+                    "Попробуй ещё раз.")
+                return
+        else:
+            scale = Decimal(10000)
+            try:
+                for m, tok in zip(members, tokens):
+                    d = Decimal(tok.replace(" ", "").replace(",", "."))
+                    if d < 0:
+                        raise ValueError
+                    w = int((d * scale).to_integral_value())
+                    if w > 0:
+                        split_values[str(m["user_id"])] = w
+            except (InvalidOperation, ValueError):
+                await message.reply_text(
+                    "⚠️ Не разобрал доли. Пример: <code>2, 1, 1</code>",
+                    parse_mode="HTML")
+                return
+            if not split_values:
+                await message.reply_text("⚠️ Сумма долей должна быть больше нуля.")
+                return
+        draft["split_mode"] = mode
+        draft["split_values"] = split_values
+        set_state(st, chat.id, user.id, {"step": "expense_draft", "draft": draft})
+        try:
+            rates_req = await get_rates(ctx, required=True)
+        except RatesUnavailable:
+            rates_req = rates
+        text, kb = render_expense_confirm(st, chat.id, draft, rates_req, user.id)
+        prompt_id = state.get("prompt_message_id")
+        sent = False
+        if prompt_id:
+            try:
+                await ctx.application.bot.edit_message_text(
+                    chat_id=chat.id, message_id=prompt_id, text=text,
+                    reply_markup=kb, parse_mode="HTML")
+                sent = True
+            except BadRequest:
+                sent = False
+        if not sent:
+            await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    elif state.get("step") in ("edit_title", "edit_note"):
+        draft = state.get("draft") or {}
+        entry_id = draft.get("entry_id")
+        entry = st.get_entry(chat.id, entry_id) if entry_id else None
+        if not entry or not st.can_modify(entry, user.id):
+            clear_state(st, chat.id, user.id)
+            await message.reply_text("⚠️ Запись не найдена или уже недоступна.")
+            return
+        raw = (message.text or "").strip()
+        if state.get("step") == "edit_title":
+            if not raw:
+                await message.reply_text("⚠️ Название не может быть пустым.")
+                return
+            updates = {"title": raw[:120]}
+            flash = "✅ Название обновлено"
+        else:
+            updates = {"note": "" if raw in ("-", "—") else raw[:500]}
+            flash = "✅ Заметка обновлена" if updates["note"] else "✅ Заметка убрана"
+        try:
+            st.update_entry(chat.id, entry_id, updates)
+        except ValueError as exc:
+            await message.reply_text(f"⚠️ {exc}")
+            return
+        clear_state(st, chat.id, user.id)
+        rates_req = await get_rates(ctx)
+        text, kb = render_entry_manage(st, chat.id, user.id, entry_id, rates_req, flash=flash)
+        prompt_id = state.get("prompt_message_id")
+        sent = False
+        if prompt_id:
+            try:
+                await ctx.application.bot.edit_message_text(
+                    chat_id=chat.id, message_id=prompt_id, text=text,
+                    reply_markup=kb, parse_mode="HTML")
+                sent = True
+            except BadRequest:
+                sent = False
+        if not sent:
+            await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    elif state.get("step") == "edit_amount":
+        draft = state.get("draft") or {}
+        entry_id = draft.get("entry_id")
+        entry = st.get_entry(chat.id, entry_id) if entry_id else None
+        if not entry or not st.can_modify(entry, user.id):
+            clear_state(st, chat.id, user.id)
+            await message.reply_text("⚠️ Запись не найдена или уже недоступна.")
+            return
+        try:
+            minor, code = parse_simple_amount(message.text, entry["currency"])
+        except ValueError as exc:
+            await message.reply_text(f"⚠️ {exc}")
+            return
+        try:
+            rates_req = await get_rates(ctx, required=True)
+            amount_base = to_base_cents(minor, code, rates_req)
+        except RatesUnavailable:
+            await message.reply_text("⚠️ Курсы валют временно недоступны, попробуй чуть позже.")
+            return
+        try:
+            st.update_entry(chat.id, entry_id, {
+                "amount_minor": minor, "currency": code, "amount_base": amount_base})
+        except ValueError as exc:
+            await message.reply_text(f"⚠️ {exc}")
+            return
+        clear_state(st, chat.id, user.id)
+        text, kb = render_entry_manage(st, chat.id, user.id, entry_id, rates_req,
+                                       flash="✅ Сумма обновлена")
+        prompt_id = state.get("prompt_message_id")
+        sent = False
+        if prompt_id:
+            try:
+                await ctx.application.bot.edit_message_text(
+                    chat_id=chat.id, message_id=prompt_id, text=text,
+                    reply_markup=kb, parse_mode="HTML")
+                sent = True
+            except BadRequest:
+                sent = False
+        if not sent:
+            await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    elif state.get("step") in ("recurring_title", "recurring_amount", "recurring_day"):
+        prompt_id = state.get("prompt_message_id")
+        draft = dict(state.get("draft") or {})
+        member = st.get_member(chat.id, user.id)
+        default_currency = (member or {}).get("currency") or "USD"
+        cancel_kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("❌ Отмена", callback_data="rec:cancel")]])
+        if state.get("step") == "recurring_title":
+            raw = (message.text or "").strip()
+            if not raw:
+                await message.reply_text("⚠️ Название не может быть пустым.")
+                return
+            draft = {"title": raw[:80]}
+            set_state(st, chat.id, user.id, {
+                "step": "recurring_amount", "draft": draft,
+                "prompt_message_id": prompt_id})
+            text = (
+                "🔁 <b>Новый регулярный платёж</b>\n\n"
+                f"Название: <b>{esc(draft['title'])}</b>\n\n"
+                f"Напиши сумму — например <code>500</code> или <code>20 $</code> "
+                f"(валюта по умолчанию — {default_currency}). "
+                "Ответь реплаем на это сообщение.")
+            await _edit_or_reply(ctx, message, prompt_id, chat.id, text, cancel_kb)
+            return
+        if state.get("step") == "recurring_amount":
+            try:
+                minor, code = parse_simple_amount(message.text, default_currency)
+            except ValueError as exc:
+                await message.reply_text(f"⚠️ {exc}")
+                return
+            if minor <= 0 or code not in CURRENCIES:
+                await message.reply_text("⚠️ Сумма должна быть больше нуля.")
+                return
+            draft["amount_minor"] = int(minor)
+            draft["currency"] = code
+            set_state(st, chat.id, user.id, {
+                "step": "recurring_day", "draft": draft,
+                "prompt_message_id": prompt_id})
+            text = (
+                "🔁 <b>Новый регулярный платёж</b>\n\n"
+                f"Название: <b>{esc(draft.get('title', ''))}</b>\n"
+                f"Сумма: {format_money(int(minor), code)}\n\n"
+                "Напиши день месяца числом от 1 до 31 — например <code>15</code>. "
+                "В этот день бот напомнит о платеже.")
+            await _edit_or_reply(ctx, message, prompt_id, chat.id, text, cancel_kb)
+            return
+        # recurring_day
+        try:
+            day = int((message.text or "").strip())
+        except ValueError:
+            await message.reply_text("⚠️ День месяца — число от 1 до 31.")
+            return
+        if not 1 <= day <= 31:
+            await message.reply_text("⚠️ День месяца — число от 1 до 31.")
+            return
+        draft["day_of_month"] = day
+        payer = (member or {}).get("link_payer") or user.id
+        if not st.get_member(chat.id, payer):
+            payer = user.id
+        draft["payer"] = payer
+        draft["category"] = extras.guess_category(draft.get("title", ""))
+        set_state(st, chat.id, user.id, {
+            "step": "recurring_confirm", "draft": draft,
+            "prompt_message_id": prompt_id})
+        rates = await get_rates(ctx)
+        text, kb = render_recurring_confirm(st, chat.id, user.id, draft, rates)
+        await _edit_or_reply(ctx, message, prompt_id, chat.id, text, kb)
+        return
 
     elif state.get("step") == "settle_custom":
         draft = state.get("draft") or {}
@@ -1101,6 +1876,59 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 
+async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    message = update.effective_message
+    if not chat or not user or not message or not message.photo:
+        return
+    st = store(ctx)
+    state = get_state(st, chat.id, user.id)
+    if not state or state.get("step") != "receipt_photo":
+        return
+    draft = state.get("draft") or {}
+    entry_id = draft.get("entry_id")
+    entry = st.get_entry(chat.id, entry_id) if entry_id else None
+    if not entry or not st.can_modify(entry, user.id):
+        clear_state(st, chat.id, user.id)
+        await message.reply_text("⚠️ Запись не найдена или уже недоступна.")
+        return
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    photo = message.photo[-1]
+    try:
+        tg_file = await ctx.application.bot.get_file(photo.file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+        if len(raw) > 1_500_000:
+            await message.reply_text("⚠️ Фото слишком большое — попробуй меньше или сожми.")
+            return
+        mime = "image/jpeg"
+        data = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+        st.set_receipt(chat.id, entry_id, data)
+    except Exception:
+        log.exception("receipt photo failed")
+        await message.reply_text("⚠️ Не получилось сохранить фото, попробуй ещё раз.")
+        return
+    clear_state(st, chat.id, user.id)
+    rates = await get_rates(ctx)
+    text, kb = render_entry_manage(st, chat.id, user.id, entry_id, rates,
+                                   flash="📎 Чек прикреплён")
+    prompt_id = state.get("prompt_message_id")
+    sent = False
+    if prompt_id:
+        try:
+            await ctx.application.bot.edit_message_text(
+                chat_id=chat.id, message_id=prompt_id, text=text,
+                reply_markup=kb, parse_mode="HTML")
+            sent = True
+        except BadRequest:
+            sent = False
+    if not sent:
+        await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+
 # -------------------------------------------------------------- callbacks
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1117,6 +1945,60 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     def alert(text):
         return query.answer(text, show_alert=True)
+
+    rec_action = data.split(":")[1] if data.startswith("rec:") and ":" in data else ""
+    if data.startswith("rec:") and rec_action in ("add", "skip"):
+        parts = data.split(":")
+        action = rec_action
+        try:
+            rec_id = int(parts[2])
+        except (IndexError, ValueError):
+            await alert("Некорректный платёж.")
+            return
+        rec = st.get_recurring(rec_id)
+        if not rec or int(rec.get("chat_id")) != int(chat_id):
+            await alert("Платёж не найден.")
+            return
+        if not member:
+            await alert("Ты не участник банка. Нажми «Вступить в общий банк».")
+            return
+        now = datetime.now()
+        ym = f"{now.year:04d}-{now.month:02d}"
+        if action == "skip":
+            st.set_recurring_last_run(rec_id, ym)
+            await query.answer("Пропущено")
+            try:
+                await query.edit_message_text(
+                    f"🔁 «{esc(rec['title'])}» в этом месяце пропущено.",
+                    parse_mode="HTML")
+            except BadRequest:
+                pass
+            return
+        if action == "add":
+            try:
+                rates_req = await get_rates(ctx, required=True)
+                amount_base = to_base_cents(
+                    int(rec["amount_minor"]), rec["currency"], rates_req)
+            except RatesUnavailable:
+                await alert("Курсы валют временно недоступны, попробуй позже.")
+                return
+            payer_id = rec.get("payer") if st.get_member(chat_id, rec.get("payer")) else user_id
+            st.add_expense(
+                chat_id, payer_id, user_id, rec["title"],
+                int(rec["amount_minor"]), rec["currency"], amount_base,
+                category=rec.get("category") or extras.guess_category(rec["title"]))
+            st.set_recurring_last_run(rec_id, ym)
+            await query.answer("✅ Регулярная трата добавлена")
+            try:
+                await query.edit_message_text(
+                    f"✅ Добавлено: «{esc(rec['title'])}» — "
+                    f"{format_money(int(rec['amount_minor']), rec['currency'])}",
+                    parse_mode="HTML")
+            except BadRequest:
+                pass
+            return
+        await query.answer()
+        return
 
     # Panels are personal: never let a click on someone else's panel
     # change it (or act as for them).
@@ -1156,6 +2038,8 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             text, kb = render_currency(st, chat_id, user_id)
         elif screen == "instruction":
             text, kb = render_instruction()
+        elif screen == "stats":
+            text, kb = render_stats(st, chat_id, user_id, rates)
         else:
             text, kb = render_main(st, chat_id, user_id, rates)
         await edit_message(query, text, kb)
@@ -1207,6 +2091,342 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text, kb = render_main(st, chat_id, user_id, rates)
         await edit_message(query, text, kb)
         return
+
+    if data.startswith("rec:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "list":
+            text, kb = render_recurring(st, chat_id, user_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "new":
+            prompt = (
+                "🔁 <b>Новый регулярный платёж</b>\n\n"
+                "Напиши название — например, «Аренда» или «Интернет». "
+                "Ответь реплаем на это сообщение.")
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("❌ Отмена", callback_data="rec:cancel")]])
+            set_state(st, chat_id, user_id, {
+                "step": "recurring_title",
+                "prompt_message_id": query.message.message_id})
+            await edit_message(query, prompt, kb)
+            await query.answer()
+            return
+        if action == "del" and len(parts) > 2 and parts[2].isdigit():
+            ok = st.delete_recurring(chat_id, int(parts[2]))
+            text, kb = render_recurring(
+                st, chat_id, user_id, rates,
+                flash="✅ Платёж удалён" if ok else "Платёж уже удалён")
+            await edit_message(query, text, kb)
+            await query.answer("Платёж удалён" if ok else "Не найден")
+            return
+        if action == "cancel":
+            clear_state(st, chat_id, user_id)
+            text, kb = render_recurring(st, chat_id, user_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer("Отменено")
+            return
+        if action == "create":
+            state = get_state(st, chat_id, user_id) or {}
+            draft = state.get("draft") or {}
+            try:
+                title = (draft.get("title") or "").strip()[:80]
+                minor = int(draft.get("amount_minor") or 0)
+                code = draft.get("currency") or ""
+                day = int(draft.get("day_of_month") or 0)
+                payer = int(draft.get("payer") or 0)
+                if (not title or minor <= 0 or code not in CURRENCIES
+                        or not 1 <= day <= 31 or not st.get_member(chat_id, payer)):
+                    raise ValueError
+            except (TypeError, ValueError):
+                clear_state(st, chat_id, user_id)
+                await alert("Черновик устарел — начни заново.")
+                text, kb = render_recurring(st, chat_id, user_id, rates)
+                await edit_message(query, text, kb)
+                return
+            st.add_recurring(
+                chat_id, title, minor, code,
+                extras.guess_category(title), payer, day, user_id)
+            clear_state(st, chat_id, user_id)
+            text, kb = render_recurring(st, chat_id, user_id, rates,
+                                        flash=f"✅ «{esc(title)}» сохранён")
+            await edit_message(query, text, kb)
+            await query.answer("✅ Регулярный платёж добавлен")
+            return
+        await query.answer()
+        return
+
+    if data.startswith("hist:"):
+        parts = data.split(":")
+        kind = parts[1] if len(parts) > 1 else ""
+        if kind not in ("expense", "debt", "settlement"):
+            kind = None
+        offset = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        text, kb = render_history(st, chat_id, user_id, offset, rates, kind=kind)
+        await edit_message(query, text, kb)
+        await query.answer()
+        return
+
+    if data == "trash":
+        text, kb = render_trash(st, chat_id, user_id, rates)
+        await edit_message(query, text, kb)
+        await query.answer()
+        return
+
+    if data.startswith("restore:"):
+        try:
+            entry_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await alert("Некорректная запись.")
+            return
+        if st.restore_entry(chat_id, entry_id, within=24 * 3600):
+            await query.answer("↩️ Запись возвращена в историю")
+        else:
+            await alert("Вернуть можно только в течение 24 часов.")
+        text, kb = render_trash(st, chat_id, user_id, rates)
+        await edit_message(query, text, kb)
+        return
+
+    if data == "remind":
+        balances = st.balances(chat_id)
+        members = st.list_members(chat_id)
+        debtors = [m for m in members if balances.get(m["user_id"], 0) < 0]
+        if not debtors:
+            await alert("Долгов нет — напоминать некому 🎉")
+            return
+        seed = f"{chat_id}:{int(time.time() // 86400)}"
+        lines = []
+        for m in debtors:
+            code = m.get("currency") or "USD"
+            total = fmt_in(-balances[m["user_id"]], code, rates)
+            lines.append(extras.nudge_line(seed + ":" + str(m["user_id"])).format(
+                name=esc(member_label(m)), total=total))
+        try:
+            await ctx.application.bot.send_message(
+                chat_id=chat_id, text="\n".join(lines), parse_mode="HTML")
+            await query.answer("🔔 Напоминание отправлено в чат")
+        except Exception:
+            log.exception("remind failed")
+            await alert("Не получилось отправить напоминание.")
+        return
+
+    if data == "export":
+        names = name_map(st, chat_id)
+        csv_bytes = extras.history_to_csv(st.all_entries(chat_id), names)
+        try:
+            from telegram import InputFile
+            buf = io.BytesIO(csv_bytes)
+            buf.name = "bank-history.csv"
+            await ctx.application.bot.send_document(
+                chat_id=chat_id,
+                document=InputFile(buf, filename="bank-history.csv"),
+                caption="📤 История банка (CSV)")
+            await query.answer("📤 CSV отправлен в чат")
+        except Exception:
+            log.exception("export failed")
+            await alert("Не получилось отправить CSV.")
+        return
+
+    if data == "settle_all":
+        if not st.balances(chat_id) or all(v >= 0 for v in st.balances(chat_id).values()):
+            await alert("Долгов нет — все в расчёте 🎉")
+            return
+        text, kb = render_settle_all_confirm(st, chat_id, user_id, rates)
+        await edit_message(query, text, kb)
+        await query.answer()
+        return
+
+    if data == "settle_all:yes":
+        balances = st.balances(chat_id)
+        debtors = [(uid, -cents) for uid, cents in balances.items() if cents < 0]
+        if not debtors:
+            await alert("Долгов уже нет 🎉")
+            return
+        for uid, debt in debtors:
+            if st.get_member(chat_id, uid):
+                try:
+                    st.add_settlement(chat_id, uid, uid, debt)
+                except ValueError:
+                    pass
+        clear_state(st, chat_id, user_id)
+        text, kb = render_balances(st, chat_id, user_id, rates)
+        await edit_message(query, text, kb)
+        await query.answer("🧹 Все долги закрыты")
+        return
+
+    if data.startswith("tpl:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "list":
+            text, kb = render_templates(st, chat_id, user_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "del" and len(parts) > 2 and parts[2].isdigit():
+            st.delete_template(chat_id, user_id, int(parts[2]))
+            text, kb = render_templates(st, chat_id, user_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer("Шаблон удалён")
+            return
+        if action == "use" and len(parts) > 2 and parts[2].isdigit():
+            tpl = next((x for x in st.list_templates(chat_id, user_id)
+                        if int(x["id"]) == int(parts[2])), None)
+            if not tpl:
+                await alert("Шаблон не найден.")
+                return
+            try:
+                rates_req = await get_rates(ctx, required=True)
+            except RatesUnavailable:
+                await alert("Курсы валют временно недоступны.")
+                return
+            payer = member.get("link_payer") or user_id
+            if not st.get_member(chat_id, payer):
+                payer = user_id
+            draft = {
+                "title": tpl["title"],
+                "amount_minor": int(tpl["amount_minor"]),
+                "currency": tpl["currency"],
+                "amount_base": to_base_cents(
+                    int(tpl["amount_minor"]), tpl["currency"], rates_req),
+                "payer": payer,
+                "added_by": user_id,
+                "category": tpl.get("category") or extras.guess_category(tpl["title"]),
+            }
+            set_state(st, chat_id, user_id, {"step": "expense_draft", "draft": draft})
+            text, kb = render_expense_confirm(st, chat_id, draft, rates_req, user_id)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+
+    if data.startswith("edit:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "list":
+            offset = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            text, kb = render_edit_list(st, chat_id, user_id, offset, rates)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        try:
+            entry_id = int(parts[2]) if len(parts) > 2 else 0
+        except ValueError:
+            await alert("Некорректная запись.")
+            return
+        entry = st.get_entry(chat_id, entry_id)
+        if not entry:
+            await alert("Запись не найдена или удалена.")
+            return
+        if not st.can_modify(entry, user_id):
+            await alert("Менять можно только свои записи (кто добавил или платил).")
+            return
+        if action == "open":
+            text, kb = render_entry_manage(st, chat_id, user_id, entry_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action in ("title", "amount", "note"):
+            if entry["kind"] == "settlement":
+                await alert("Закрытие долга нельзя изменить.")
+                return
+            prompts = {
+                "title": (f"✏️ <b>Новое название</b>\n\nЗапись №{entry_id}: "
+                          f"{esc(entry['title'] or '')}\n\nНапиши название и ответь "
+                          "реплаем на это сообщение."),
+                "amount": (f"✏️ <b>Новая сумма</b>\n\nЗапись №{entry_id}: "
+                           f"{format_money(entry['amount_minor'], entry['currency'])}\n\n"
+                           f"Напиши сумму одной строкой, например <code>500</code> или "
+                           f"<code>20 $</code> (валюта по умолчанию — {entry['currency']})."),
+                "note": (f"📝 <b>Заметка к записи №{entry_id}</b>\n\n"
+                         "Напиши текст заметки (или <code>-</code>, чтобы убрать). "
+                         "Ответь реплаем на это сообщение."),
+            }
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("❌ Отмена", callback_data=f"edit:open:{entry_id}:0")]])
+            await edit_message(query, prompts[action], kb)
+            set_state(st, chat_id, user_id, {
+                "step": f"edit_{action}",
+                "draft": {"entry_id": entry_id},
+                "prompt_message_id": query.message.message_id})
+            await query.answer()
+            return
+        if action == "cat":
+            text, kb = render_entry_categories(entry_id, entry.get("category") or "other")
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "setcat" and len(parts) > 3:
+            code = parts[3]
+            if code not in extras.CATEGORIES:
+                await alert("Неизвестная категория.")
+                return
+            st.update_entry(chat_id, entry_id, {"category": code})
+            text, kb = render_entry_manage(st, chat_id, user_id, entry_id, rates,
+                                           flash="✅ Категория обновлена")
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action in ("payer", "debtor"):
+            text, kb = render_entry_member_choice(
+                st, chat_id, user_id, entry_id, action, rates)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action in ("setpayer", "setdebtor") and len(parts) > 3:
+            try:
+                uid = int(parts[3])
+            except ValueError:
+                await alert("Некорректный участник.")
+                return
+            if not st.get_member(chat_id, uid):
+                await alert("Участник не найден в банке.")
+                return
+            if action == "setdebtor":
+                if entry["kind"] != "debt":
+                    await alert("У траты нет должника.")
+                    return
+                if uid == int(entry["payer"]):
+                    await alert("Должник и получатель должны быть разными.")
+                    return
+                updates = {"debtor": uid}
+            else:
+                if entry["kind"] == "debt" and uid == int(entry["debtor"]):
+                    await alert("Должник и получатель должны быть разными.")
+                    return
+                updates = {"payer": uid}
+            try:
+                st.update_entry(chat_id, entry_id, updates)
+            except ValueError as exc:
+                await alert(str(exc))
+                return
+            text, kb = render_entry_manage(st, chat_id, user_id, entry_id, rates,
+                                           flash="✅ Участник обновлён")
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "receipt":
+            if entry["kind"] == "settlement":
+                await alert("К закрытию долга чек не прикрепить.")
+                return
+            prompt = (
+                "📎 <b>Чек к записи №%s</b>\n\n"
+                "Пришли фото чека одним сообщением (ответь на это сообщение)." % entry_id)
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("❌ Отмена", callback_data=f"edit:open:{entry_id}:0")]])
+            await edit_message(query, prompt, kb)
+            set_state(st, chat_id, user_id, {
+                "step": "receipt_photo",
+                "draft": {"entry_id": entry_id},
+                "prompt_message_id": query.message.message_id})
+            await query.answer()
+            return
+        if action == "receipt_off":
+            st.delete_receipt(chat_id, entry_id)
+            text, kb = render_entry_manage(st, chat_id, user_id, entry_id, rates,
+                                           flash="🗑 Чек убран")
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
 
     if data == "debt":
         text, kb = render_debt_debtor(st, chat_id, user_id, rates)
@@ -1287,6 +2507,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except ValueError:
                 await alert("Некорректная запись.")
                 return
+            entry = st.get_entry(chat_id, entry_id)
+            if entry and not st.can_modify(entry, user_id):
+                await alert("Удалять можно только свои записи (кто добавил или платил).")
+                return
             text, kb = render_history_delete_confirm(
                 st, chat_id, user_id, entry_id, offset, rates)
             if text is None:
@@ -1303,8 +2527,12 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except ValueError:
                 await alert("Некорректная запись.")
                 return
-            if st.delete_entry(chat_id, entry_id):
-                await query.answer("🗑 Удалено из истории")
+            entry = st.get_entry(chat_id, entry_id)
+            if entry and not st.can_modify(entry, user_id):
+                await alert("Удалять можно только свои записи (кто добавил или платил).")
+                return
+            if st.delete_entry(chat_id, entry_id, deleted_by=user_id):
+                await query.answer("🗑 Удалено (вернуть можно 24 ч в корзине)")
             else:
                 await alert("Запись уже удалена.")
             text, kb = render_history(st, chat_id, user_id, offset, rates)
@@ -1335,10 +2563,112 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 draft = dict(draft)
                 draft["payer"] = payer_id
                 set_state(st, chat_id, user_id,
-                                {"step": "expense_draft", "draft": draft})
+                          {"step": "expense_draft", "draft": draft})
                 text, kb = render_expense_confirm(st, chat_id, draft, rates, user_id)
                 await edit_message(query, text, kb)
             await query.answer()
+            return
+        if action == "back":
+            set_state(st, chat_id, user_id, {"step": "expense_draft", "draft": dict(draft)})
+            text, kb = render_expense_confirm(st, chat_id, draft, rates, user_id)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "cat":
+            text, kb = render_expense_categories(
+                extras.normalize_category(draft.get("category")))
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action.startswith("setcat:"):
+            code = action.split(":", 1)[1]
+            if code not in extras.CATEGORIES:
+                await alert("Неизвестная категория.")
+                return
+            draft = dict(draft)
+            draft["category"] = code
+            set_state(st, chat_id, user_id, {"step": "expense_draft", "draft": draft})
+            text, kb = render_expense_confirm(st, chat_id, draft, rates, user_id)
+            await edit_message(query, text, kb)
+            await query.answer("🏷 Категория выбрана")
+            return
+        if action == "parts":
+            text, kb = render_expense_parts(st, chat_id, draft)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action.startswith("part:"):
+            try:
+                uid = int(action.split(":", 1)[1])
+            except ValueError:
+                await alert("Некорректный участник.")
+                return
+            members = st.list_members(chat_id)
+            all_ids = {m["user_id"] for m in members}
+            if uid not in all_ids:
+                await alert("Участник не найден в банке.")
+                return
+            current = ({int(x) for x in draft["participants"]}
+                       if draft.get("participants") is not None else set(all_ids))
+            if uid in current:
+                current.discard(uid)
+            else:
+                current.add(uid)
+            draft = dict(draft)
+            ordered = [m["user_id"] for m in members if m["user_id"] in current]
+            draft["participants"] = None if set(ordered) == all_ids else ordered
+            draft.pop("split_mode", None)
+            draft.pop("split_values", None)
+            set_state(st, chat_id, user_id, {"step": "expense_draft", "draft": draft})
+            text, kb = render_expense_parts(st, chat_id, draft)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "parts:all":
+            draft = dict(draft)
+            draft["participants"] = None
+            draft.pop("split_mode", None)
+            draft.pop("split_values", None)
+            set_state(st, chat_id, user_id, {"step": "expense_draft", "draft": draft})
+            text, kb = render_expense_parts(st, chat_id, draft)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "parts:done":
+            if draft.get("participants") is not None and not draft.get("participants"):
+                await alert("Выбери хотя бы одного участника.")
+                return
+            set_state(st, chat_id, user_id, {"step": "expense_draft", "draft": dict(draft)})
+            text, kb = render_expense_confirm(st, chat_id, draft, rates, user_id)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "shares":
+            text, kb = render_expense_shares_mode(st, chat_id, draft)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action.startswith("sharemode:"):
+            mode = action.split(":", 1)[1]
+            if mode not in ("exact", "weights"):
+                await alert("Некорректный режим.")
+                return
+            draft = dict(draft)
+            draft["split_mode"] = mode
+            draft.pop("split_values", None)
+            text, kb = render_expense_shares_prompt(st, chat_id, draft, mode)
+            await edit_message(query, text, kb)
+            set_state(st, chat_id, user_id, {
+                "step": "expense_shares", "draft": draft,
+                "prompt_message_id": query.message.message_id})
+            await query.answer()
+            return
+        if action == "tpl":
+            st.add_template(
+                chat_id, user_id, draft["title"], int(draft["amount_minor"]),
+                draft["currency"],
+                draft.get("category") or extras.guess_category(draft["title"]))
+            await query.answer("⭐ Шаблон сохранён")
             return
         if action == "confirm":
             try:
@@ -1346,19 +2676,44 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except RatesUnavailable:
                 await alert("Курсы валют временно недоступны.")
                 return
+            mode = draft.get("split_mode") or "equal"
+            participants = draft.get("participants")
+            split_values = draft.get("split_values")
+            if mode not in ("exact", "weights"):
+                mode = "equal"
+            if mode == "equal" and participants is not None and not participants:
+                await alert("Выбери хотя бы одного участника.")
+                return
+            kwargs = {"category": draft.get("category")
+                      or extras.guess_category(draft["title"])}
+            if mode in ("exact", "weights") and split_values:
+                kwargs["split_mode"] = mode
+                kwargs["split_values"] = split_values
+            elif participants is not None:
+                kwargs["split_mode"] = "participants"
+                kwargs["participants"] = participants
             expense_id = st.add_expense(
-                chat_id, draft["payer"], draft["added_by"], draft["title"],
-                draft["amount_minor"], draft["currency"], draft["amount_base"])
+                chat_id, draft["payer"], draft.get("added_by") or user_id,
+                draft["title"], draft["amount_minor"], draft["currency"],
+                draft["amount_base"], **kwargs)
             clear_state(st, chat_id, user_id)
             names = name_map(st, chat_id)
             members = st.list_members(chat_id)
-            share = draft["amount_base"] // max(len(members), 1)
             currency = viewer_currency(st, chat_id, user_id)
+            if mode in ("exact", "weights") and split_values:
+                share_line = "Доли распределены по выбору"
+            elif participants is not None:
+                share_line = f"Делится на {len(participants)} участников"
+            else:
+                share = draft["amount_base"] // max(len(members), 1)
+                share_line = f"Доля каждого: ≈ {fmt_in(share, currency, rates_req)}"
+            cat_meta = extras.category_meta(kwargs["category"])
             text = (
                 "✅ <b>Трата добавлена</b>\n\n"
                 f"🛒 {esc(draft['title'])} — {format_money(draft['amount_minor'], draft['currency'])}\n"
+                f"🏷 {cat_meta['emoji']} {cat_meta['label']}\n"
                 f"Платил(а): {esc(name_of(names, draft['payer']))}\n"
-                f"Доля каждого: ≈ {fmt_in(share, currency, rates_req)}\n"
+                f"{share_line}\n"
                 f"№ {expense_id}"
             )
             kb = InlineKeyboardMarkup(
@@ -1495,6 +2850,109 @@ async def start_expense_prompt_from_query(query, ctx, chat_id, user_id):
         "step": "expense_input", "prompt_message_id": query.message.message_id})
 
 
+DEFAULT_RATES = dict(FALLBACK_RATES)
+
+
+async def run_housekeeping(app, now=None, force: bool = False, force_digest: bool = False):
+    """Idempotent background chores: purge old trash, recurring payments,
+    weekly digest. Called after webhook updates, by /api/cron, and by the
+    polling job queue when available."""
+    bot_data = getattr(app, "bot_data", None)
+    st = bot_data.get("store") if bot_data else None
+    if not st:
+        return {"skipped": True}
+    ts = int(now if now is not None else time.time())
+    if not force:
+        last = st.get_meta("last_housekeeping")
+        try:
+            if last and ts - int(last) < 300:
+                return {"skipped": True}
+        except ValueError:
+            pass
+    st.set_meta("last_housekeeping", str(ts))
+    result = {"purged": 0, "recurring": 0, "digests": 0}
+    rates = st.get_rates_any() or dict(DEFAULT_RATES)
+    now_dt = datetime.fromtimestamp(ts)
+    ym = f"{now_dt.year:04d}-{now_dt.month:02d}"
+    for bank in st.all_banks():
+        chat_id = bank["chat_id"]
+        title = bank.get("title") or "Общий банк"
+        try:
+            result["purged"] += int(st.purge_old_deleted(chat_id) or 0)
+            for rec in st.list_recurring(chat_id):
+                if rec.get("last_run_ym") == ym:
+                    continue
+                try:
+                    day = int(rec.get("day_of_month") or 1)
+                except (TypeError, ValueError):
+                    day = 1
+                if day > now_dt.day:
+                    continue
+                if not st.list_members(chat_id):
+                    continue
+                line = extras.recurring_line(f"{chat_id}:{rec['id']}:{ym}").format(
+                    title=esc(rec["title"]),
+                    amount=format_money(int(rec["amount_minor"]), rec["currency"]))
+                kb = InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ Добавить", callback_data=f"rec:add:{rec['id']}"),
+                    InlineKeyboardButton("Пропустить", callback_data=f"rec:skip:{rec['id']}"),
+                ]])
+                try:
+                    await app.bot.send_message(
+                        chat_id=chat_id, text=line, reply_markup=kb, parse_mode="HTML")
+                    st.set_recurring_last_run(rec["id"], ym)
+                    result["recurring"] += 1
+                except Exception:
+                    log.exception("recurring reminder failed for chat %s", chat_id)
+
+            key = f"digest:{chat_id}"
+            last_digest = st.get_meta(key)
+            if not last_digest:
+                st.set_meta(key, str(ts))
+            else:
+                try:
+                    due = force_digest or ts - int(last_digest) >= 7 * 86400
+                except ValueError:
+                    due = True
+                if due:
+                    members = st.list_members(chat_id)
+                    if len(members) >= 2:
+                        balances = st.balances(chat_id)
+                        debtors = [m for m in members
+                                   if balances.get(m["user_id"], 0) < 0]
+                        week = st.expenses_since(chat_id, ts - 7 * 86400)
+                        week_total = sum(int(r["amount_base"]) for r in week)
+                        if debtors or week_total:
+                            lines = [extras.digest_head(
+                                f"{chat_id}:{ym}:{ts // 86400}").format(bank=esc(title))]
+                            if week_total:
+                                lines.append(
+                                    f"💸 За неделю потрачено: <b>{format_money(week_total, 'USD')}</b>")
+                            if debtors:
+                                lines.append("")
+                                lines.append("Долги:")
+                                for m in debtors:
+                                    code = m.get("currency") or "USD"
+                                    total = fmt_in(-balances[m["user_id"]], code, rates)
+                                    lines.append(f"• {esc(member_label(m))} — <b>{total}</b>")
+                            else:
+                                lines.append("Долгов нет — все в расчёте 🎉")
+                            await app.bot.send_message(
+                                chat_id=chat_id, text="\n".join(lines), parse_mode="HTML")
+                            result["digests"] += 1
+                        st.set_meta(key, str(ts))
+        except Exception:
+            log.exception("housekeeping failed for chat %s", chat_id)
+    return result
+
+
+async def housekeeping_job(ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        await run_housekeeping(ctx.application, force=True)
+    except Exception:
+        log.exception("housekeeping job failed")
+
+
 async def on_error(update, ctx):
     log.exception("update failed", exc_info=ctx.error)
 
@@ -1505,9 +2963,16 @@ async def post_init(app: Application):
         BotCommand("jewish", "Панель общего банка"),
         BotCommand("add", "Добавить трату: /add Продукты 120 GEL"),
         BotCommand("balance", "Балансы участников"),
+        BotCommand("stats", "Итоги месяца"),
         BotCommand("join", "Вступить в общий банк"),
         BotCommand("help", "Как пользоваться"),
     ])
+    try:
+        jq = app.job_queue
+        if jq is not None:
+            jq.run_repeating(housekeeping_job, interval=6 * 3600, first=300)
+    except Exception:
+        pass  # job-queue extra not installed (Vercel cron / webhook hooks handle it)
 
 
 def get_token() -> str:
@@ -1542,9 +3007,11 @@ def build_application(app_store: Store) -> Application:
     app.add_handler(CommandHandler("jewish", cmd_jewish))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("balance", cmd_balance))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("join", cmd_join))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
     return app

@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS expenses (
     amount_minor INTEGER,
     currency TEXT,
     amount_base INTEGER,
+    category TEXT,
+    note TEXT,
+    deleted_at INTEGER,
+    deleted_by INTEGER,
     created_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS shares (
@@ -72,6 +76,39 @@ CREATE TABLE IF NOT EXISTS bot_drafts (
     payload TEXT,
     created_at INTEGER,
     PRIMARY KEY (chat_id, user_id, kind)
+);
+CREATE TABLE IF NOT EXISTS receipts (
+    entry_id INTEGER PRIMARY KEY,
+    chat_id INTEGER,
+    data TEXT,
+    created_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS expense_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER,
+    user_id INTEGER,
+    title TEXT,
+    amount_minor INTEGER,
+    currency TEXT,
+    category TEXT,
+    created_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS recurring_expenses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER,
+    title TEXT,
+    amount_minor INTEGER,
+    currency TEXT,
+    category TEXT,
+    payer INTEGER,
+    day_of_month INTEGER,
+    created_by INTEGER,
+    last_run_ym TEXT,
+    created_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
 );
 """
 
@@ -108,6 +145,10 @@ PG_SCHEMA = [
         amount_minor BIGINT,
         currency TEXT,
         amount_base BIGINT,
+        category TEXT,
+        note TEXT,
+        deleted_at BIGINT,
+        deleted_by BIGINT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
@@ -142,6 +183,47 @@ PG_SCHEMA = [
         payload TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         PRIMARY KEY (chat_id, user_id, kind)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS receipts (
+        entry_id BIGINT PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        data TEXT NOT NULL,
+        created_at BIGINT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS expense_templates (
+        id BIGSERIAL PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        title TEXT,
+        amount_minor BIGINT,
+        currency TEXT,
+        category TEXT,
+        created_at BIGINT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS recurring_expenses (
+        id BIGSERIAL PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        title TEXT,
+        amount_minor BIGINT,
+        currency TEXT,
+        category TEXT,
+        payer BIGINT,
+        day_of_month INTEGER,
+        created_by BIGINT,
+        last_run_ym TEXT,
+        created_at BIGINT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS app_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT
     )
     """,
 ]
@@ -191,12 +273,29 @@ class Store:
                 )
                 for stmt in PG_SCHEMA:
                     self._conn.execute(stmt)
+                for col, decl in (
+                    ("category", "TEXT"),
+                    ("note", "TEXT"),
+                    ("deleted_at", "BIGINT"),
+                    ("deleted_by", "BIGINT"),
+                ):
+                    self._conn.execute(
+                        f"ALTER TABLE expenses ADD COLUMN IF NOT EXISTS {col} {decl}")
                 self._conn.commit()
             else:
                 self._conn = sqlite3.connect(path or "jewish.db", check_same_thread=False)
                 self._conn.row_factory = sqlite3.Row
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.executescript(SQLITE_SCHEMA)
+                cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(expenses)")}
+                for col, decl in (
+                    ("category", "TEXT"),
+                    ("note", "TEXT"),
+                    ("deleted_at", "INTEGER"),
+                    ("deleted_by", "INTEGER"),
+                ):
+                    if col not in cols:
+                        self._conn.execute(f"ALTER TABLE expenses ADD COLUMN {col} {decl}")
                 self._conn.commit()
 
     # -- low-level helpers (SQL written with ? placeholders) -------------
@@ -370,7 +469,7 @@ class Store:
             self._commit()
 
     # ---- rates cache ---------------------------------------------------
-    def get_rates(self, max_age: int = 12 * 3600):
+    def get_rates(self, max_age: int = 30 * 60):
         with self._lock:
             row = self._exec(
                 "SELECT rates_json, fetched_at FROM rates_cache WHERE id=1"
@@ -388,6 +487,13 @@ class Store:
                 "SELECT rates_json FROM rates_cache WHERE id=1"
             ).fetchone()
             return json.loads(row["rates_json"]) if row else None
+
+    def get_rates_fetched_at(self):
+        with self._lock:
+            row = self._exec(
+                "SELECT fetched_at FROM rates_cache WHERE id=1"
+            ).fetchone()
+            return _epoch(row["fetched_at"]) if row else None
 
     def set_rates(self, rates: dict):
         with self._lock:
@@ -444,41 +550,96 @@ class Store:
             self._commit()
 
     # ---- expenses / balances -------------------------------------------
+    @staticmethod
+    def _split_cents(total: int, weights: dict) -> dict:
+        """Largest-remainder split of `total` cents by positive weights."""
+        items = [(int(uid), int(w)) for uid, w in weights.items() if int(w) > 0]
+        tw = sum(w for _, w in items)
+        if tw <= 0:
+            raise ValueError("no positive shares")
+        alloc = {}
+        rem = []
+        allocated = 0
+        for uid, w in items:
+            num = total * w
+            base = num // tw
+            alloc[uid] = base
+            allocated += base
+            rem.append((uid, num - base * tw))
+        rem.sort(key=lambda x: (-x[1], x[0]))
+        i = 0
+        while allocated < total and rem:
+            alloc[rem[i % len(rem)][0]] += 1
+            allocated += 1
+            i += 1
+        return {u: c for u, c in alloc.items() if c > 0}
+
     def add_expense(self, chat_id, payer, added_by, title, amount_minor,
-                    currency, amount_base) -> int:
-        """Split equally among current members. A member with a link-payer
-        redirects his share to that payer (pays for two)."""
+                    currency, amount_base, category=None, note=None,
+                    participants=None, split_mode="equal", split_values=None) -> int:
+        """Record an expense. Default: split equally among all current members
+        (a member with a link-payer redirects his share to that payer).
+        Optional `participants` limits the split to chosen members, and
+        `split_mode` 'weights'/'exact' with `split_values` {uid: number}
+        splits proportionally / by given shares."""
         members = self.list_members(chat_id)
         if not members:
             raise ValueError("no members")
         member_ids = {m["user_id"] for m in members}
-        n = len(members)
-        base_share = amount_base // n
-        remainder = amount_base - base_share * n
+        links = {m["user_id"]: m.get("link_payer") for m in members}
+        if split_mode in ("weights", "exact") and split_values:
+            weights = {}
+            for raw_id, raw_val in split_values.items():
+                try:
+                    uid = int(raw_id)
+                    val = int(raw_val)
+                except Exception:
+                    continue
+                if uid in member_ids and val > 0:
+                    weights[uid] = val
+            if not weights:
+                raise ValueError("no valid shares")
+            raw_shares = self._split_cents(amount_base, weights)
+        elif participants is not None:
+            chosen = [m for m in members if m["user_id"] in {
+                int(x) for x in participants if str(x).lstrip("-").isdigit()
+            }]
+            if not chosen:
+                raise ValueError("no participants")
+            raw_shares = self._split_cents(
+                amount_base, {m["user_id"]: 1 for m in chosen})
+        else:
+            # legacy equal split (order-aware remainder, same as before)
+            n = len(members)
+            base_share = amount_base // n
+            remainder = amount_base - base_share * n
+            raw_shares = {}
+            for i, m in enumerate(members):
+                raw_shares[m["user_id"]] = base_share + (1 if i < remainder else 0)
         shares: dict[int, int] = {}
-        for i, m in enumerate(members):
-            effective = m["user_id"]
-            link = m.get("link_payer")
-            if link and link != m["user_id"] and link in member_ids:
-                effective = link
-            cents = base_share + (1 if i < remainder else 0)
+        for uid, cents in raw_shares.items():
+            if cents <= 0:
+                continue
+            link = links.get(uid)
+            effective = link if link and link != uid and link in member_ids else uid
             shares[effective] = shares.get(effective, 0) + cents
         with self._lock:
+            note_val = (note or "").strip() or None
             if self._is_pg:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
-                    "amount_minor, currency, amount_base) "
-                    "VALUES (?, 'expense', ?, ?, ?, ?, ?, ?) RETURNING id",
+                    "amount_minor, currency, amount_base, category, note) "
+                    "VALUES (?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                     (chat_id, title, payer, added_by, amount_minor, currency,
-                     amount_base),
+                     amount_base, category or "other", note_val),
                 )
             else:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
-                    "amount_minor, currency, amount_base, created_at) "
-                    "VALUES (?, 'expense', ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    "amount_minor, currency, amount_base, category, note, created_at) "
+                    "VALUES (?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                     (chat_id, title, payer, added_by, amount_minor, currency,
-                     amount_base, int(time.time())),
+                     amount_base, category or "other", note_val, int(time.time())),
                 )
             expense_id = int(cur.fetchone()["id"])
             self._execmany(
@@ -487,6 +648,55 @@ class Store:
             )
             self._commit()
             return expense_id
+
+    def _rescale_shares(self, chat_id: int, entry_id: int, new_total: int):
+        rows = self._exec(
+            "SELECT debtor, cents FROM shares WHERE chat_id=? AND expense_id=?",
+            (chat_id, int(entry_id)),
+        ).fetchall()
+        old = {int(r["debtor"]): int(r["cents"]) for r in rows}
+        self._exec(
+            "DELETE FROM shares WHERE chat_id=? AND expense_id=?",
+            (chat_id, int(entry_id)),
+        )
+        if old and sum(old.values()) > 0:
+            alloc = self._split_cents(int(new_total), old)
+            self._execmany(
+                "INSERT INTO shares(expense_id, chat_id, debtor, cents) VALUES (?, ?, ?, ?)",
+                [(int(entry_id), chat_id, d, c) for d, c in alloc.items() if c],
+            )
+
+    def update_entry(self, chat_id: int, entry_id: int, updates: dict):
+        """Edit an expense or debt. Returns updated entry or raises ValueError."""
+        entry = self.get_entry(chat_id, entry_id)
+        if not entry:
+            raise ValueError("Запись не найдена")
+        kind = entry["kind"]
+        if kind == "settlement":
+            raise ValueError("Закрытие долга нельзя изменить — удали и создай заново")
+        allowed = {
+            "expense": {"title", "category", "note", "payer", "amount_minor", "currency", "amount_base"},
+            "debt": {"title", "category", "note", "payer", "debtor", "amount_minor", "currency", "amount_base"},
+        }[kind]
+        fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
+        if not fields:
+            return entry
+        if kind == "debt":
+            payer = int(fields.get("payer", entry["payer"]))
+            debtor = int(fields.get("debtor", entry["debtor"]))
+            if payer == debtor:
+                raise ValueError("Должник и получатель должны быть разными людьми")
+        with self._lock:
+            sets = ", ".join(f"{k}=?" for k in fields)
+            params = list(fields.values()) + [chat_id, int(entry_id)]
+            self._exec(
+                f"UPDATE expenses SET {sets} WHERE chat_id=? AND id=? AND deleted_at IS NULL",
+                tuple(params),
+            )
+            if kind == "expense" and "amount_base" in fields:
+                self._rescale_shares(chat_id, int(entry_id), int(fields["amount_base"]))
+            self._commit()
+        return self.get_entry(chat_id, entry_id)
 
     @staticmethod
     def compute_allocations(balances: dict, amount: int):
@@ -553,33 +763,51 @@ class Store:
             return expense_id
 
     def add_debt(self, chat_id, creditor, debtor, added_by, title,
-                 amount_minor, currency, amount_base) -> int:
+                 amount_minor, currency, amount_base, note=None) -> int:
         """Hang a personal debt on one member: debtor owes creditor only."""
         if int(creditor) == int(debtor):
             raise ValueError("creditor and debtor must differ")
         title = (title or "").strip() or "Долг"
+        note_val = (note or "").strip() or None
         with self._lock:
             if self._is_pg:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
-                    "debtor, amount_minor, currency, amount_base) "
-                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    "debtor, amount_minor, currency, amount_base, note) "
+                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                     (chat_id, title, creditor, added_by, debtor, amount_minor,
-                     currency, amount_base),
+                     currency, amount_base, note_val),
                 )
             else:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
-                    "debtor, amount_minor, currency, amount_base, created_at) "
-                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    "debtor, amount_minor, currency, amount_base, note, created_at) "
+                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
                     (chat_id, title, creditor, added_by, debtor, amount_minor,
-                     currency, amount_base, int(time.time())),
+                     currency, amount_base, note_val, int(time.time())),
                 )
             expense_id = int(cur.fetchone()["id"])
             self._commit()
             return expense_id
 
-    def get_entry(self, chat_id: int, entry_id: int):
+    @staticmethod
+    def can_modify(entry: dict, user_id: int) -> bool:
+        """Who may edit/delete a history entry: its author or the payer
+        (for settlements also the debtor)."""
+        if not entry:
+            return False
+        uid = int(user_id)
+        kind = entry.get("kind")
+        payer = entry.get("payer")
+        debtor = entry.get("debtor")
+        added_by = entry.get("added_by")
+        if uid == added_by or uid == payer:
+            return True
+        if kind == "settlement" and uid == debtor:
+            return True
+        return False
+
+    def get_entry(self, chat_id: int, entry_id: int, include_deleted: bool = False):
         """Single history row (expense / settlement / debt) or None."""
         with self._lock:
             row = self._exec(
@@ -590,33 +818,81 @@ class Store:
                 return None
             d = dict(row)
             d["created_at"] = _epoch(d.get("created_at"))
+            if d.get("deleted_at") is not None:
+                d["deleted_at"] = _epoch(d.get("deleted_at"))
+                if not include_deleted:
+                    return None
+            else:
+                d["deleted_at"] = None
             return d
 
-    def delete_entry(self, chat_id: int, entry_id: int) -> bool:
-        """Remove a history entry and its shares/allocations; balances
-        recompute from the remaining rows."""
+    def delete_entry(self, chat_id: int, entry_id: int, deleted_by=None) -> bool:
+        """Soft-delete a history entry (can be restored within 24h);
+        balances recompute from active rows."""
         entry_id = int(entry_id)
         with self._lock:
             row = self._exec(
-                "SELECT id FROM expenses WHERE chat_id=? AND id=?",
+                "SELECT id FROM expenses WHERE chat_id=? AND id=? AND deleted_at IS NULL",
                 (chat_id, entry_id),
             ).fetchone()
             if not row:
                 return False
             self._exec(
-                "DELETE FROM shares WHERE chat_id=? AND expense_id=?",
-                (chat_id, entry_id),
-            )
-            self._exec(
-                "DELETE FROM settlement_allocations WHERE chat_id=? AND expense_id=?",
-                (chat_id, entry_id),
-            )
-            self._exec(
-                "DELETE FROM expenses WHERE chat_id=? AND id=?",
-                (chat_id, entry_id),
+                "UPDATE expenses SET deleted_at=?, deleted_by=? "
+                "WHERE chat_id=? AND id=? AND deleted_at IS NULL",
+                (int(time.time()), deleted_by, chat_id, entry_id),
             )
             self._commit()
             return True
+
+    def restore_entry(self, chat_id: int, entry_id: int, within: int = 86400) -> bool:
+        entry = self.get_entry(chat_id, entry_id, include_deleted=True)
+        if not entry or entry.get("deleted_at") is None:
+            return False
+        if int(time.time()) - int(entry["deleted_at"]) > within:
+            return False
+        with self._lock:
+            self._exec(
+                "UPDATE expenses SET deleted_at=NULL, deleted_by=NULL "
+                "WHERE chat_id=? AND id=?",
+                (chat_id, int(entry_id)),
+            )
+            self._commit()
+            return True
+
+    def list_deleted(self, chat_id: int, within: int = 86400):
+        since = int(time.time()) - int(within)
+        with self._lock:
+            rows = self._exec(
+                "SELECT * FROM expenses WHERE chat_id=? AND deleted_at IS NOT NULL "
+                "AND deleted_at >= ? ORDER BY deleted_at DESC, id DESC",
+                (chat_id, since),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["created_at"] = _epoch(d.get("created_at"))
+                d["deleted_at"] = _epoch(d.get("deleted_at"))
+                out.append(d)
+            return out
+
+    def purge_old_deleted(self, chat_id: int, older_than: int = 7 * 86400):
+        cutoff = int(time.time()) - int(older_than)
+        with self._lock:
+            rows = self._exec(
+                "SELECT id FROM expenses WHERE chat_id=? AND deleted_at IS NOT NULL "
+                "AND deleted_at < ?",
+                (chat_id, cutoff),
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            for eid in ids:
+                self._exec("DELETE FROM receipts WHERE chat_id=? AND entry_id=?", (chat_id, eid))
+                self._exec("DELETE FROM shares WHERE chat_id=? AND expense_id=?", (chat_id, eid))
+                self._exec("DELETE FROM settlement_allocations WHERE chat_id=? AND expense_id=?", (chat_id, eid))
+                self._exec("DELETE FROM expenses WHERE chat_id=? AND id=?", (chat_id, eid))
+            if ids:
+                self._commit()
+            return len(ids)
 
     def balances(self, chat_id: int) -> dict:
         """user_id -> USD cents. Positive: others owe him. Negative: he owes."""
@@ -624,7 +900,7 @@ class Store:
         with self._lock:
             rows = self._exec(
                 "SELECT kind, payer, debtor, amount_base, id FROM expenses "
-                "WHERE chat_id=?",
+                "WHERE chat_id=? AND deleted_at IS NULL",
                 (chat_id,),
             ).fetchall()
             for row in rows:
@@ -650,8 +926,9 @@ class Store:
                     result[creditor] = result.get(creditor, 0) + int(row["amount_base"])
                     result[debtor] = result.get(debtor, 0) - int(row["amount_base"])
             shares = self._exec(
-                "SELECT debtor, SUM(cents) AS total FROM shares WHERE chat_id=? "
-                "GROUP BY debtor",
+                "SELECT s.debtor AS debtor, SUM(s.cents) AS total FROM shares s "
+                "JOIN expenses e ON e.id = s.expense_id "
+                "WHERE s.chat_id=? AND e.deleted_at IS NULL GROUP BY s.debtor",
                 (chat_id,),
             ).fetchall()
             for s in shares:
@@ -663,7 +940,7 @@ class Store:
         with self._lock:
             row = self._exec(
                 "SELECT COALESCE(SUM(amount_base), 0) AS t FROM expenses "
-                "WHERE chat_id=? AND kind='expense'",
+                "WHERE chat_id=? AND kind='expense' AND deleted_at IS NULL",
                 (chat_id,),
             ).fetchone()
             return int(row["t"])
@@ -671,8 +948,8 @@ class Store:
     def history(self, chat_id: int, limit: int = 8, offset: int = 0):
         with self._lock:
             rows = self._exec(
-                "SELECT * FROM expenses WHERE chat_id=? ORDER BY id DESC "
-                "LIMIT ? OFFSET ?",
+                "SELECT * FROM expenses WHERE chat_id=? AND deleted_at IS NULL "
+                "ORDER BY id DESC LIMIT ? OFFSET ?",
                 (chat_id, limit, offset),
             ).fetchall()
             out = []
@@ -685,9 +962,319 @@ class Store:
     def history_count(self, chat_id: int) -> int:
         with self._lock:
             row = self._exec(
-                "SELECT COUNT(*) AS c FROM expenses WHERE chat_id=?", (chat_id,)
+                "SELECT COUNT(*) AS c FROM expenses WHERE chat_id=? AND deleted_at IS NULL",
+                (chat_id,),
             ).fetchone()
             return int(row["c"])
+
+    def all_entries(self, chat_id: int, limit: int = 10000):
+        with self._lock:
+            rows = self._exec(
+                "SELECT * FROM expenses WHERE chat_id=? AND deleted_at IS NULL "
+                "ORDER BY id DESC LIMIT ?",
+                (chat_id, int(limit)),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["created_at"] = _epoch(d.get("created_at"))
+                out.append(d)
+            return out
+
+    def _filter_clause(self, chat_id, kind=None, member_id=None, ym=None):
+        where = ["chat_id=?", "deleted_at IS NULL"]
+        params = [int(chat_id)]
+        if kind and kind != "all":
+            where.append("kind=?")
+            params.append(kind)
+        if member_id is not None:
+            where.append("(payer=? OR debtor=? OR added_by=?)")
+            mid = int(member_id)
+            params.extend([mid, mid, mid])
+        if ym:
+            bounds = self._month_bounds(ym)
+            if bounds:
+                start, end = bounds
+                if self._is_pg:
+                    where.append(
+                        "created_at >= to_timestamp(?::double precision) "
+                        "AND created_at < to_timestamp(?::double precision)")
+                    params.extend([start, end])
+                else:
+                    where.append("created_at >= ? AND created_at < ?")
+                    params.extend([start, end])
+        return " AND ".join(where), params
+
+    @staticmethod
+    def _month_bounds(ym):
+        try:
+            y, m = int(str(ym)[:4]), int(str(ym)[5:7])
+            if m < 1 or m > 12:
+                return None
+            start = int(datetime(y, m, 1).timestamp())
+            ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+            end = int(datetime(ny, nm, 1).timestamp())
+            return start, end
+        except Exception:
+            return None
+
+    def _filtered_rows(self, chat_id, kind=None, member_id=None, ym=None):
+        where, params = self._filter_clause(chat_id, kind, member_id, ym)
+        with self._lock:
+            rows = self._exec(
+                f"SELECT * FROM expenses WHERE {where} ORDER BY id DESC",
+                tuple(params),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["created_at"] = _epoch(d.get("created_at"))
+            if d.get("deleted_at") is not None:
+                d["deleted_at"] = _epoch(d.get("deleted_at"))
+            out.append(d)
+        return out
+
+    def history_filtered(self, chat_id: int, kind=None, member_id=None, ym=None,
+                         q=None, limit: int = 20, offset: int = 0):
+        rows = self._filtered_rows(chat_id, kind, member_id, ym)
+        query = str(q or "").strip().lower()
+        if query:
+            rows = [r for r in rows
+                    if query in str(r.get("title") or "").lower()]
+        start = max(0, int(offset))
+        return rows[start:start + max(0, int(limit))]
+
+    def history_filtered_count(self, chat_id: int, kind=None, member_id=None,
+                               ym=None, q=None) -> int:
+        rows = self._filtered_rows(chat_id, kind, member_id, ym)
+        query = str(q or "").strip().lower()
+        if query:
+            rows = [r for r in rows
+                    if query in str(r.get("title") or "").lower()]
+        return len(rows)
+
+    def stats(self, chat_id: int, ym: str | None = None) -> dict:
+        """Monthly summary: spent base, by category and by payer."""
+        now = datetime.now()
+        ym = ym or f"{now.year:04d}-{now.month:02d}"
+        where, params = self._filter_clause(chat_id, "expense", None, ym)
+        with self._lock:
+            rows = self._exec(
+                f"SELECT category, payer, amount_base FROM expenses WHERE {where}",
+                tuple(params),
+            ).fetchall()
+        by_cat: dict[str, int] = {}
+        by_payer: dict[int, int] = {}
+        total = 0
+        for r in rows:
+            amt = int(r["amount_base"] or 0)
+            total += amt
+            cat = r["category"] or "other"
+            by_cat[cat] = by_cat.get(cat, 0) + amt
+            pid = int(r["payer"])
+            by_payer[pid] = by_payer.get(pid, 0) + amt
+        return {
+            "ym": ym,
+            "spent_base": total,
+            "count": len(rows),
+            "by_category": [
+                {"category": c, "amount_base": v}
+                for c, v in sorted(by_cat.items(), key=lambda x: -x[1])
+            ],
+            "by_payer": [
+                {"user_id": u, "paid_base": v}
+                for u, v in sorted(by_payer.items(), key=lambda x: -x[1])
+            ],
+        }
+
+    def expenses_since(self, chat_id: int, since_ts: int):
+        if self._is_pg:
+            cond = "created_at >= to_timestamp(?::double precision)"
+        else:
+            cond = "created_at >= ?"
+        with self._lock:
+            rows = self._exec(
+                "SELECT * FROM expenses WHERE chat_id=? AND kind='expense' "
+                f"AND deleted_at IS NULL AND {cond} ORDER BY id DESC",
+                (chat_id, int(since_ts)),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["created_at"] = _epoch(d.get("created_at"))
+                out.append(d)
+            return out
+
+    # ---- receipts / templates / recurring / meta ------------------------
+    def set_receipt(self, chat_id: int, entry_id: int, data: str):
+        with self._lock:
+            self._exec("DELETE FROM receipts WHERE chat_id=? AND entry_id=?",
+                       (chat_id, int(entry_id)))
+            self._exec(
+                "INSERT INTO receipts(entry_id, chat_id, data, created_at) VALUES (?, ?, ?, ?)",
+                (int(entry_id), chat_id, data, int(time.time())),
+            )
+            self._commit()
+
+    def get_receipt(self, chat_id: int, entry_id: int):
+        with self._lock:
+            row = self._exec(
+                "SELECT data FROM receipts WHERE chat_id=? AND entry_id=?",
+                (chat_id, int(entry_id)),
+            ).fetchone()
+            return row["data"] if row else None
+
+    def delete_receipt(self, chat_id: int, entry_id: int):
+        with self._lock:
+            self._exec(
+                "DELETE FROM receipts WHERE chat_id=? AND entry_id=?",
+                (chat_id, int(entry_id)),
+            )
+            self._commit()
+
+    def receipt_ids(self, chat_id: int) -> set:
+        with self._lock:
+            rows = self._exec(
+                "SELECT entry_id FROM receipts WHERE chat_id=?", (chat_id,)
+            ).fetchall()
+            return {int(r["entry_id"]) for r in rows}
+
+    def list_templates(self, chat_id: int, user_id: int):
+        with self._lock:
+            rows = self._exec(
+                "SELECT * FROM expense_templates WHERE chat_id=? AND user_id=? "
+                "ORDER BY id DESC LIMIT 20",
+                (chat_id, int(user_id)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_template(self, chat_id: int, user_id: int, title: str,
+                     amount_minor: int, currency: str, category: str) -> int:
+        with self._lock:
+            existing = self._exec(
+                "SELECT id FROM expense_templates WHERE chat_id=? AND user_id=? "
+                "AND title=? AND amount_minor=? AND currency=?",
+                (chat_id, int(user_id), title, int(amount_minor), currency),
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
+            if self._is_pg:
+                cur = self._exec(
+                    "INSERT INTO expense_templates(chat_id, user_id, title, amount_minor, "
+                    "currency, category, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, int(user_id), title, int(amount_minor), currency,
+                     category, int(time.time())),
+                )
+            else:
+                cur = self._exec(
+                    "INSERT INTO expense_templates(chat_id, user_id, title, amount_minor, "
+                    "currency, category, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, int(user_id), title, int(amount_minor), currency,
+                     category, int(time.time())),
+                )
+            tid = int(cur.fetchone()["id"])
+            self._commit()
+            return tid
+
+    def delete_template(self, chat_id: int, user_id: int, template_id: int) -> bool:
+        with self._lock:
+            row = self._exec(
+                "SELECT id FROM expense_templates WHERE chat_id=? AND user_id=? AND id=?",
+                (chat_id, int(user_id), int(template_id)),
+            ).fetchone()
+            if not row:
+                return False
+            self._exec("DELETE FROM expense_templates WHERE id=?", (int(template_id),))
+            self._commit()
+            return True
+
+    def list_recurring(self, chat_id: int):
+        with self._lock:
+            rows = self._exec(
+                "SELECT * FROM recurring_expenses WHERE chat_id=? ORDER BY day_of_month, id",
+                (chat_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_recurring(self, chat_id: int, title: str, amount_minor: int,
+                      currency: str, category: str, payer: int,
+                      day_of_month: int, created_by: int) -> int:
+        with self._lock:
+            if self._is_pg:
+                cur = self._exec(
+                    "INSERT INTO recurring_expenses(chat_id, title, amount_minor, currency, "
+                    "category, payer, day_of_month, created_by, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, title, int(amount_minor), currency, category, int(payer),
+                     int(day_of_month), int(created_by), int(time.time())),
+                )
+            else:
+                cur = self._exec(
+                    "INSERT INTO recurring_expenses(chat_id, title, amount_minor, currency, "
+                    "category, payer, day_of_month, created_by, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, title, int(amount_minor), currency, category, int(payer),
+                     int(day_of_month), int(created_by), int(time.time())),
+                )
+            rid = int(cur.fetchone()["id"])
+            self._commit()
+            return rid
+
+    def delete_recurring(self, chat_id: int, recurring_id: int) -> bool:
+        with self._lock:
+            row = self._exec(
+                "SELECT id FROM recurring_expenses WHERE chat_id=? AND id=?",
+                (chat_id, int(recurring_id)),
+            ).fetchone()
+            if not row:
+                return False
+            self._exec("DELETE FROM recurring_expenses WHERE chat_id=? AND id=?",
+                       (chat_id, int(recurring_id)))
+            self._commit()
+            return True
+
+    def get_recurring(self, recurring_id: int):
+        with self._lock:
+            row = self._exec(
+                "SELECT * FROM recurring_expenses WHERE id=?", (int(recurring_id),)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def set_recurring_last_run(self, recurring_id: int, ym: str):
+        with self._lock:
+            self._exec(
+                "UPDATE recurring_expenses SET last_run_ym=? WHERE id=?",
+                (ym, int(recurring_id)),
+            )
+            self._commit()
+
+    def all_banks(self):
+        with self._lock:
+            rows = self._exec(
+                "SELECT chat_id, title FROM banks ORDER BY chat_id"
+            ).fetchall()
+            return [{"chat_id": int(r["chat_id"]), "title": r["title"]} for r in rows]
+
+    def get_meta(self, key: str):
+        with self._lock:
+            row = self._exec("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str):
+        with self._lock:
+            if self._is_pg:
+                self._exec(
+                    "INSERT INTO app_meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                    (key, str(value)),
+                )
+            else:
+                self._exec(
+                    "INSERT INTO app_meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, str(value)),
+                )
+            self._commit()
 
 
 def simplify_debts(balances: dict):

@@ -6,19 +6,30 @@ Vercel's Python runtime loads the module-level ``app`` (FastAPI/ASGI):
   Application from bot.py (personal chat panels, /jewish, notifications).
 - ``GET /`` — the Mini App page (web/index.html). Opened from the panel
   button or the chat Menu Button; per-user screens, no shared flipping.
-- ``GET /api/state``, ``POST /api/join|expense|settle|debt|delete|link|currency|leave``
+- ``GET /api/state``, ``POST /api/join|expense|settle|debt|link|currency|leave``
   (also unified ``POST /api/action``) — Mini App API. ``debt`` hangs a personal
-  debt on one member; ``delete`` removes a history entry and recomputes balances. Auth is Telegram
-  signed initData sent as ``Authorization: Bearer <initData>`` (the
+  debt on one member; expenses accept category, note, split_mode
+  (all/participants/weights/exact) and split_values. Auth is Telegram signed
+  initData sent as ``Authorization: Bearer <initData>`` (the
   ``X-Telegram-Init-Data`` header is accepted too). No extra env needed
   beyond BOT_TOKEN + DATABASE_URL already used by the bot; the public
   base URL for WebApp buttons is derived from the webhook request Host
   (WEBAPP_URL / APP_URL env still override it).
+- ``POST /api/update|delete|restore|settle_all|remind|template/add|template/delete|recurring/add|recurring/delete|receipt``,
+  ``GET /api/history|receipt|export`` — editing, soft delete + restore within
+  24h, categories/stats, templates, recurring payments, receipts (<=2MB data
+  URL), CSV export, “close all debts”, chat reminders. Permissions: author or
+  payer (settlement debtor for gift settlements); enforced server-side.
+- ``GET /api/cron`` — housekeeping (purge old trash, monthly recurring
+  reminders, weekly digest). Optional ``CRON_SECRET``; Vercel Cron calls it
+  daily via vercel.json. Housekeeping also piggybacks on webhook updates
+  (throttled) and on PTB's job_queue in polling mode.
 - Expense/settlement actions via the Mini App post a short notification
   message into the group chat.
 
 Env: BOT_TOKEN (or TELEGRAM_BOT_TOKEN), DATABASE_URL (Neon, pooled),
-optional TELEGRAM_WEBHOOK_SECRET / WEBHOOK_SECRET, MAX_MEMBERS.
+optional TELEGRAM_WEBHOOK_SECRET / WEBHOOK_SECRET, CRON_SECRET,
+WEBAPP_DEV_USER_ID (local debug), MAX_MEMBERS.
 """
 
 from __future__ import annotations
@@ -27,9 +38,10 @@ import asyncio
 import hmac
 import logging
 import os
+import time
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -39,8 +51,18 @@ from telegram import (
 )
 
 import bot as botmod
+import extras
 from bot import build_application, esc, get_token, load_env, make_store, post_init, set_webapp_base
-from money import CURRENCIES, RatesUnavailable, fetch_rates, format_money, parse_to_minor, to_base_cents
+from money import (
+    CURRENCIES,
+    FALLBACK_RATES,
+    RatesUnavailable,
+    fetch_rates,
+    format_money,
+    from_base_cents,
+    parse_to_minor,
+    to_base_cents,
+)
 from store import BankFullError, Store, simplify_debts
 from webserver import validate_init_data
 
@@ -208,7 +230,7 @@ async def _rates(st: Store, required: bool = False):
             return cached
         if required:
             raise RatesUnavailable("rates unavailable")
-        return {"USD": 1.0, "EUR": 0.92, "GEL": 2.7, "UAH": 41.0}
+        return dict(FALLBACK_RATES)
 
 
 def _valid_amount_minor(amount_str) -> int:
@@ -236,6 +258,26 @@ async def _notify(chat_id: int, text: str):
 
 
 # --------------------------------------------------------------------- API
+def _entry_dict(r: dict, names: dict, viewer_id: int, receipts: set | None = None) -> dict:
+    return {
+        "id": r["id"],
+        "kind": r["kind"],
+        "title": r["title"],
+        "category": r.get("category") or "other",
+        "note": r.get("note") or "",
+        "payer_id": r["payer"],
+        "payer_name": names.get(r["payer"], str(r["payer"])),
+        "debtor_id": r.get("debtor"),
+        "debtor_name": names.get(r.get("debtor"), ""),
+        "amount_minor": r["amount_minor"],
+        "currency": r["currency"],
+        "amount_base": r["amount_base"],
+        "created_at": r["created_at"],
+        "has_receipt": bool(receipts and r["id"] in receipts),
+        "can_modify": bool(Store.can_modify(r, viewer_id)),
+    }
+
+
 def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
     user_id = int(user["id"])
     bank = st.get_bank(chat_id) or {}
@@ -247,6 +289,7 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
         "member_count": len(members),
         "max_members": st.max_members,
         "rates": rates,
+        "rates_updated_at": st.get_rates_fetched_at(),
         "is_member": member is not None,
     }
     if not member:
@@ -254,21 +297,32 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
         return base
     balances = st.balances(chat_id)
     names = {m["user_id"]: _label(m) for m in members}
-    history = []
-    for r in st.history(chat_id, 20, 0):
-        history.append({
-            "id": r["id"],
-            "kind": r["kind"],
-            "title": r["title"],
-            "payer_id": r["payer"],
-            "payer_name": names.get(r["payer"], str(r["payer"])),
-            "debtor_id": r.get("debtor"),
-            "debtor_name": names.get(r.get("debtor"), ""),
-            "amount_minor": r["amount_minor"],
-            "currency": r["currency"],
-            "amount_base": r["amount_base"],
-            "created_at": r["created_at"],
+    receipts = st.receipt_ids(chat_id)
+    history = [
+        _entry_dict(r, names, user_id, receipts)
+        for r in st.history(chat_id, 20, 0)
+    ]
+    deleted = []
+    for r in st.list_deleted(chat_id):
+        item = _entry_dict(r, names, user_id, receipts)
+        item["deleted_at"] = r.get("deleted_at")
+        deleted.append(item)
+    recurring = []
+    for r in st.list_recurring(chat_id):
+        recurring.append({
+            "id": r["id"], "title": r["title"],
+            "amount_minor": r["amount_minor"], "currency": r["currency"],
+            "category": r.get("category") or "other",
+            "payer_id": r.get("payer"),
+            "payer_name": names.get(r.get("payer"), ""),
+            "day_of_month": r.get("day_of_month"),
+            "last_run_ym": r.get("last_run_ym"),
         })
+    templates = [{
+        "id": r["id"], "title": r["title"],
+        "amount_minor": r["amount_minor"], "currency": r["currency"],
+        "category": r.get("category") or "other",
+    } for r in st.list_templates(chat_id, user_id)]
     base.update({
         "viewer": {
             "id": user_id,
@@ -290,6 +344,15 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
             "amount_base": v,
         } for d, c, v in simplify_debts(balances)],
         "history": history,
+        "history_total": st.history_count(chat_id),
+        "deleted": deleted,
+        "stats": st.stats(chat_id),
+        "templates": templates,
+        "recurring": recurring,
+        "categories": [
+            {"code": code, "label": meta["label"], "emoji": meta["emoji"]}
+            for code, meta in extras.CATEGORIES.items()
+        ],
     })
     return base
 
@@ -316,16 +379,67 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         if currency not in CURRENCIES:
             raise ApiError(400, "Неподдерживаемая валюта")
         minor = _valid_amount_minor(body.get("amount"))
+        category = extras.normalize_category(body.get("category"))
+        if not body.get("category"):
+            category = extras.guess_category(title)
+        note = str(body.get("note") or "").strip()[:500]
         try:
             payer_id = int(body.get("payer_id")) if body.get("payer_id") is not None else user_id
         except Exception:
             raise ApiError(400, "Некорректный плательщик")
         if not st.get_member(chat_id, payer_id):
             raise ApiError(400, "Плательщик должен быть участником банка")
+        member_ids = {m["user_id"] for m in st.list_members(chat_id)}
+        split_mode = str(body.get("split_mode") or "equal").strip().lower()
+        participants = None
+        split_values = None
+        if split_mode == "participants" or (split_mode == "equal" and body.get("participants")):
+            raw = body.get("participants")
+            if not isinstance(raw, list) or not raw:
+                raise ApiError(400, "Выбери хотя бы одного участника")
+            participants = []
+            for x in raw:
+                try:
+                    uid = int(x)
+                except Exception:
+                    raise ApiError(400, "Некорректный участник")
+                if uid not in member_ids:
+                    raise ApiError(400, "Участник не найден в банке")
+                if uid not in participants:
+                    participants.append(uid)
+            split_mode = "participants"
+        elif split_mode in ("weights", "exact"):
+            raw = body.get("split_values")
+            if not isinstance(raw, dict) or not raw:
+                raise ApiError(400, "Укажи доли для участников")
+            cleaned = {}
+            for k, v in raw.items():
+                try:
+                    uid = int(k)
+                    num = float(str(v).replace(",", "."))
+                    if num != num or num in (float("inf"), float("-inf")):
+                        raise ValueError
+                    val = (int(round(num * 10000))
+                           if split_mode == "weights" else int(round(num)))
+                except Exception:
+                    raise ApiError(400, "Некорректная доля")
+                if uid not in member_ids:
+                    raise ApiError(400, "Участник не найден в банке")
+                if val > 0:
+                    cleaned[uid] = val
+            if not cleaned:
+                raise ApiError(400, "Укажи положительные доли")
+            if split_mode == "exact" and sum(cleaned.values()) != minor:
+                raise ApiError(400, "Сумма долей должна совпадать с общей суммой")
+            split_values = cleaned
+        else:
+            split_mode = "equal"
         rates = await _rates(st, required=True)
         amount_base = to_base_cents(minor, currency, rates)
         expense_id = st.add_expense(
-            chat_id, payer_id, user_id, title, minor, currency, amount_base)
+            chat_id, payer_id, user_id, title, minor, currency, amount_base,
+            category=category, note=note, participants=participants,
+            split_mode=split_mode, split_values=split_values)
         await _notify(
             chat_id,
             f"🛒 <b>{esc(names.get(payer_id, payer_id))}</b> добавил(а) трату "
@@ -394,6 +508,74 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         await _notify(chat_id, note)
         return {"ok": True, "entry_id": entry_id}
 
+    if action == "update":
+        try:
+            entry_id = int(body.get("entry_id"))
+        except Exception:
+            raise ApiError(400, "Не указана запись")
+        entry = st.get_entry(chat_id, entry_id)
+        if not entry:
+            raise ApiError(404, "Запись не найдена")
+        if not st.can_modify(entry, user_id):
+            raise ApiError(403, "Менять можно только свои записи (кто добавил или платил)")
+        if entry["kind"] == "settlement":
+            raise ApiError(400, "Закрытие долга нельзя изменить — удали и создай заново")
+        updates = {}
+        if "title" in body:
+            title = str(body.get("title") or "").strip()[:120]
+            if not title:
+                raise ApiError(400, "Название не может быть пустым")
+            updates["title"] = title
+        if "category" in body and body.get("category"):
+            updates["category"] = extras.normalize_category(body.get("category"))
+        if "note" in body:
+            updates["note"] = str(body.get("note") or "").strip()[:500]
+        if body.get("amount") is not None or body.get("currency") is not None:
+            currency = str(body.get("currency") or entry["currency"]).upper()
+            if currency not in CURRENCIES:
+                raise ApiError(400, "Неподдерживаемая валюта")
+            if body.get("amount") is not None:
+                minor = _valid_amount_minor(body.get("amount"))
+            else:
+                minor = int(entry["amount_minor"])
+            rates = await _rates(st, required=True)
+            updates.update({
+                "amount_minor": minor,
+                "currency": currency,
+                "amount_base": to_base_cents(minor, currency, rates),
+            })
+        if body.get("payer_id") is not None:
+            try:
+                payer_id = int(body.get("payer_id"))
+            except Exception:
+                raise ApiError(400, "Некорректный участник")
+            if not st.get_member(chat_id, payer_id):
+                raise ApiError(400, "Участник не найден в банке")
+            updates["payer"] = payer_id
+        if entry["kind"] == "debt" and body.get("debtor_id") is not None:
+            try:
+                debtor_id = int(body.get("debtor_id"))
+            except Exception:
+                raise ApiError(400, "Некорректный должник")
+            if not st.get_member(chat_id, debtor_id):
+                raise ApiError(400, "Участник не найден в банке")
+            updates["debtor"] = debtor_id
+        if not updates:
+            return {"ok": True}
+        try:
+            updated = st.update_entry(chat_id, entry_id, updates)
+        except ValueError as exc:
+            raise ApiError(400, str(exc))
+        if not updated:
+            raise ApiError(404, "Запись не найдена")
+        verb = "трату" if entry["kind"] == "expense" else "долг"
+        await _notify(
+            chat_id,
+            f"✏️ <b>{esc(names.get(user_id, user_id))}</b> изменил(а) {verb} "
+            f"«{esc(updated.get('title') or '')}» — "
+            f"<b>{format_money(updated['amount_minor'], updated['currency'])}</b>")
+        return {"ok": True}
+
     if action == "delete":
         try:
             entry_id = int(body.get("entry_id"))
@@ -402,7 +584,9 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         entry = st.get_entry(chat_id, entry_id)
         if not entry:
             raise ApiError(404, "Запись уже удалена или не найдена")
-        st.delete_entry(chat_id, entry_id)
+        if not st.can_modify(entry, user_id):
+            raise ApiError(403, "Удалять можно только свои записи (кто добавил или платил)")
+        st.delete_entry(chat_id, entry_id, deleted_by=user_id)
         kind = entry.get("kind")
         if kind == "settlement":
             what = (f"закрытие долга "
@@ -414,8 +598,150 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             what = f"трату «{esc(entry.get('title') or '')}»"
         await _notify(
             chat_id,
-            f"🗑 <b>{esc(names.get(user_id, user_id))}</b> удалил(а) из истории {what}")
+            f"🗑 <b>{esc(names.get(user_id, user_id))}</b> удалил(а) из истории {what} "
+            f"<i>(вернуть можно 24 ч)</i>")
         return {"ok": True}
+
+    if action == "restore":
+        try:
+            entry_id = int(body.get("entry_id"))
+        except Exception:
+            raise ApiError(400, "Не указана запись")
+        entry = st.get_entry(chat_id, entry_id, include_deleted=True)
+        if not entry or entry.get("deleted_at") is None:
+            raise ApiError(404, "Запись не найдена в корзине")
+        if not st.restore_entry(chat_id, entry_id, within=24 * 3600):
+            raise ApiError(400, "Вернуть можно только в течение 24 часов")
+        title = entry.get("title") or ""
+        await _notify(
+            chat_id,
+            f"↩️ <b>{esc(names.get(user_id, user_id))}</b> вернул(а) запись "
+            f"«{esc(title)}» из корзины")
+        return {"ok": True}
+
+    if action == "settle_all":
+        balances = st.balances(chat_id)
+        debtors = sorted(
+            [(uid, -cents) for uid, cents in balances.items() if cents < 0],
+            key=lambda x: (-x[1], x[0]),
+        )
+        if not debtors:
+            raise ApiError(400, "Долгов нет — все в расчёте 🎉")
+        closed = 0
+        for debtor_id, debt in debtors:
+            if not st.get_member(chat_id, debtor_id):
+                continue
+            try:
+                st.add_settlement(chat_id, debtor_id, debtor_id, debt)
+                closed += 1
+            except ValueError:
+                pass
+        await _notify(
+            chat_id,
+            f"🧹 <b>{esc(names.get(user_id, user_id))}</b> закрыл(а) все долги — "
+            f"в банке ноль 🎉")
+        return {"ok": True, "closed": closed}
+
+    if action == "remind":
+        balances = st.balances(chat_id)
+        debtors = [m for m in st.list_members(chat_id)
+                   if balances.get(m["user_id"], 0) < 0]
+        if not debtors:
+            raise ApiError(400, "Долгов нет — напоминать некому 🎉")
+        currency = (st.get_member(chat_id, user_id) or {}).get("currency") or "USD"
+        rates = await _rates(st)
+        seed = f"{chat_id}:{int(time.time() // 86400)}"
+        lines = []
+        for m in debtors:
+            total = format_money(from_base_cents(-balances[m["user_id"]], currency, rates), currency)
+            lines.append(extras.nudge_line(seed + ":" + str(m["user_id"])).format(
+                name=esc(_label(m)), total=total))
+        await _notify(chat_id, "\n".join(lines))
+        return {"ok": True, "reminded": len(debtors)}
+
+    if action == "template_add":
+        title = str(body.get("title") or "").strip()[:120]
+        if not title:
+            raise ApiError(400, "Укажи название")
+        currency = str(body.get("currency") or "USD").upper()
+        if currency not in CURRENCIES:
+            raise ApiError(400, "Неподдерживаемая валюта")
+        minor = _valid_amount_minor(body.get("amount"))
+        category = extras.normalize_category(body.get("category"))
+        if not body.get("category"):
+            category = extras.guess_category(title)
+        tid = st.add_template(chat_id, user_id, title, minor, currency, category)
+        return {"ok": True, "template_id": tid}
+
+    if action == "template_delete":
+        try:
+            tid = int(body.get("template_id"))
+        except Exception:
+            raise ApiError(400, "Не указан шаблон")
+        if not st.delete_template(chat_id, user_id, tid):
+            raise ApiError(404, "Шаблон не найден")
+        return {"ok": True}
+
+    if action == "recurring_add":
+        title = str(body.get("title") or "").strip()[:120]
+        if not title:
+            raise ApiError(400, "Укажи название")
+        currency = str(body.get("currency") or "USD").upper()
+        if currency not in CURRENCIES:
+            raise ApiError(400, "Неподдерживаемая валюта")
+        minor = _valid_amount_minor(body.get("amount"))
+        try:
+            day = int(body.get("day_of_month"))
+        except Exception:
+            raise ApiError(400, "Укажи день месяца 1–31")
+        if day < 1 or day > 31:
+            raise ApiError(400, "День месяца должен быть от 1 до 31")
+        try:
+            payer_id = int(body.get("payer_id")) if body.get("payer_id") is not None else user_id
+        except Exception:
+            raise ApiError(400, "Некорректный плательщик")
+        if not st.get_member(chat_id, payer_id):
+            raise ApiError(400, "Плательщик должен быть участником банка")
+        category = extras.normalize_category(body.get("category"))
+        if not body.get("category"):
+            category = extras.guess_category(title)
+        rid = st.add_recurring(chat_id, title, minor, currency, category,
+                               payer_id, day, user_id)
+        return {"ok": True, "recurring_id": rid}
+
+    if action == "recurring_delete":
+        try:
+            rid = int(body.get("recurring_id"))
+        except Exception:
+            raise ApiError(400, "Не указан платёж")
+        if not st.delete_recurring(chat_id, rid):
+            raise ApiError(404, "Платёж не найден")
+        return {"ok": True}
+
+    if action == "receipt":
+        try:
+            entry_id = int(body.get("entry_id"))
+        except Exception:
+            raise ApiError(400, "Не указана запись")
+        entry = st.get_entry(chat_id, entry_id)
+        if not entry:
+            raise ApiError(404, "Запись не найдена")
+        if not st.can_modify(entry, user_id):
+            raise ApiError(403, "Прикреплять чек можно только к своим записям (кто добавил или платил)")
+        if entry["kind"] == "settlement":
+            raise ApiError(400, "К закрытию долга чек не прикрепить")
+        data = body.get("data")
+        if not data:
+            st.delete_receipt(chat_id, entry_id)
+            return {"ok": True, "has_receipt": False}
+        if not isinstance(data, str) or not data.startswith((
+                "data:image/jpeg;base64,", "data:image/png;base64,",
+                "data:image/webp;base64,", "data:image/gif;base64,")):
+            raise ApiError(400, "Чек должен быть картинкой (JPEG, PNG, WebP или GIF)")
+        if len(data) > 2_000_000:
+            raise ApiError(400, "Фото слишком большое — выбери поменьше")
+        st.set_receipt(chat_id, entry_id, data)
+        return {"ok": True, "has_receipt": True}
 
     if action == "link":
         try:
@@ -511,6 +837,86 @@ async def _api_action(request: Request, action: str | None):
         return JSONResponse({"error": "rates unavailable"}, status_code=503)
 
 
+@app.get("/api/history")
+async def api_history(request: Request):
+    try:
+        st = _get_store()
+        user, init_chat, start_param = _auth(request)
+        qp = request.query_params
+        chat_id = _chat_id(query=qp)
+        _check_chat(init_chat, start_param, chat_id)
+        _member_or_403(st, chat_id, int(user["id"]))
+        kind = (qp.get("kind") or "").strip() or None
+        if kind and kind not in ("expense", "debt", "settlement"):
+            raise ApiError(400, "Неизвестный фильтр")
+        member_raw = (qp.get("member_id") or "").strip()
+        member_id = None
+        if member_raw:
+            try:
+                member_id = int(member_raw)
+            except Exception:
+                raise ApiError(400, "Некорректный участник")
+            if not st.get_member(chat_id, member_id):
+                raise ApiError(400, "Участник не найден в банке")
+        ym = (qp.get("ym") or "").strip() or None
+        if ym and not (len(ym) == 7 and ym[4] == "-" and ym[:4].isdigit()
+                       and ym[5:].isdigit() and 1 <= int(ym[5:]) <= 12):
+            raise ApiError(400, "Некорректный месяц")
+        q = (qp.get("q") or "").strip()[:80] or None
+        try:
+            limit = max(1, min(200, int(qp.get("limit") or 50)))
+            offset = max(0, int(qp.get("offset") or 0))
+        except Exception:
+            limit, offset = 50, 0
+        rows = st.history_filtered(chat_id, kind, member_id, ym, q, limit, offset)
+        names = {m["user_id"]: _label(m) for m in st.list_members(chat_id)}
+        receipts = st.receipt_ids(chat_id)
+        total = st.history_filtered_count(chat_id, kind, member_id, ym, q)
+        return {
+            "ok": True,
+            "items": [_entry_dict(r, names, int(user["id"]), receipts) for r in rows],
+            "total": total, "limit": limit, "offset": offset,
+        }
+    except ApiError as exc:
+        return JSONResponse({"error": exc.message}, status_code=exc.status)
+
+
+@app.get("/api/receipt")
+async def api_receipt_get(request: Request):
+    try:
+        st = _get_store()
+        user, init_chat, start_param = _auth(request)
+        chat_id = _chat_id(query=request.query_params)
+        _check_chat(init_chat, start_param, chat_id)
+        _member_or_403(st, chat_id, int(user["id"]))
+        try:
+            entry_id = int(request.query_params.get("entry_id"))
+        except Exception:
+            raise ApiError(400, "Не указана запись")
+        return {"ok": True, "data": st.get_receipt(chat_id, entry_id)}
+    except ApiError as exc:
+        return JSONResponse({"error": exc.message}, status_code=exc.status)
+
+
+@app.get("/api/export")
+async def api_export(request: Request):
+    try:
+        st = _get_store()
+        user, init_chat, start_param = _auth(request)
+        chat_id = _chat_id(query=request.query_params)
+        _check_chat(init_chat, start_param, chat_id)
+        _member_or_403(st, chat_id, int(user["id"]))
+        names = {m["user_id"]: _label(m) for m in st.list_members(chat_id)}
+        csv_bytes = extras.history_to_csv(st.all_entries(chat_id), names)
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="bank-history.csv"'},
+        )
+    except ApiError as exc:
+        return JSONResponse({"error": exc.message}, status_code=exc.status)
+
+
 @app.post("/api/action")
 async def api_action_unified(request: Request):
     return await _api_action(request, None)
@@ -541,6 +947,51 @@ async def api_delete(request: Request):
     return await _api_action(request, "delete")
 
 
+@app.post("/api/update")
+async def api_update(request: Request):
+    return await _api_action(request, "update")
+
+
+@app.post("/api/restore")
+async def api_restore(request: Request):
+    return await _api_action(request, "restore")
+
+
+@app.post("/api/settle_all")
+async def api_settle_all(request: Request):
+    return await _api_action(request, "settle_all")
+
+
+@app.post("/api/remind")
+async def api_remind(request: Request):
+    return await _api_action(request, "remind")
+
+
+@app.post("/api/receipt")
+async def api_receipt_set(request: Request):
+    return await _api_action(request, "receipt")
+
+
+@app.post("/api/template/add")
+async def api_template_add(request: Request):
+    return await _api_action(request, "template_add")
+
+
+@app.post("/api/template/delete")
+async def api_template_delete(request: Request):
+    return await _api_action(request, "template_delete")
+
+
+@app.post("/api/recurring/add")
+async def api_recurring_add(request: Request):
+    return await _api_action(request, "recurring_add")
+
+
+@app.post("/api/recurring/delete")
+async def api_recurring_delete(request: Request):
+    return await _api_action(request, "recurring_delete")
+
+
 @app.post("/api/link")
 async def api_link(request: Request):
     return await _api_action(request, "link")
@@ -554,6 +1005,22 @@ async def api_currency(request: Request):
 @app.post("/api/leave")
 async def api_leave(request: Request):
     return await _api_action(request, "leave")
+
+
+@app.get("/api/cron")
+async def api_cron(request: Request):
+    secret = os.environ.get("CRON_SECRET", "")
+    if secret:
+        provided = request.headers.get("authorization", "")
+        if not hmac.compare_digest(provided, f"Bearer {secret}"):
+            return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+    try:
+        ptb_app = await _ensure_initialized()
+        result = await botmod.run_housekeeping(ptb_app, force=True)
+        return {"ok": True, "result": result}
+    except Exception as exc:
+        log.exception("cron housekeeping failed")
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
 
 
 @app.post("/api/telegram")
@@ -593,6 +1060,10 @@ async def telegram_webhook(request: Request):
             except Exception:
                 log.warning("set_chat_menu_button failed", exc_info=True)
         await ptb_app.process_update(update)
+        try:
+            await botmod.run_housekeeping(ptb_app)
+        except Exception:
+            log.warning("housekeeping failed", exc_info=True)
     except Exception:
         log.exception("failed to process telegram update")
         return JSONResponse({"ok": False, "error": "internal error"}, status_code=500)

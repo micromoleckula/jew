@@ -8,9 +8,14 @@ current rates.
 from __future__ import annotations
 
 import json
+import logging
 import re
+import time
 import urllib.request
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+
+log = logging.getLogger("jewish.money")
 
 CURRENCIES = {
     "USD": "$",
@@ -41,32 +46,148 @@ for _code, _aliases in ALIASES.items():
     _CURRENCY_PATTERNS.append((_code, re.compile("|".join(_parts), re.IGNORECASE)))
 
 
+# Last-resort display rates if every provider is unreachable and no cached
+# rates exist (expenses/debts still refuse to record without live rates).
+FALLBACK_RATES = {"USD": 1.0, "EUR": 0.937, "GEL": 2.586, "UAH": 45.38}
+
+# Reject quotes older than this from providers that expose an update time.
+MAX_RATE_AGE = 3 * 86400
+
+
 class RatesUnavailable(Exception):
     pass
 
 
-def fetch_rates() -> dict:
-    """Rates per 1 USD from exchangerate-api (free, no key)."""
+def _http_json(url: str, timeout: float = 5.0):
     req = urllib.request.Request(
-        "https://open.er-api.com/v6/latest/USD",
-        headers={"User-Agent": "jewish-bot/1.0"},
+        url,
+        headers={
+            "User-Agent": "jewish-bot/2.0 (currency rates)",
+            "Accept": "application/json",
+        },
     )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _parse_ts(value):
+    """ISO string / epoch -> unix seconds; None if absent or unparseable."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value).strip()
+    if not s:
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:  # network errors etc.
-        raise RatesUnavailable(str(exc)) from exc
-    if data.get("result") != "success":
-        raise RatesUnavailable("rates api error")
-    rates = data.get("rates") or {}
-    out = {}
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        pass
+    try:
+        dt = datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        return int(dt.timestamp()) + 12 * 3600
+    except ValueError:
+        return None
+
+
+def _check_fresh(ts, source: str):
+    if ts is None:
+        return
+    age = time.time() - int(ts)
+    if age > MAX_RATE_AGE:
+        raise RatesUnavailable(f"{source}: stale quote ({int(age // 3600)}h old)")
+    if age < -2 * 86400:
+        raise RatesUnavailable(f"{source}: quote timestamp in the future")
+
+
+def _normalize_rates(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise RatesUnavailable("rates payload is not a mapping")
+    out = {"USD": 1.0}
     for code in CURRENCIES:
-        value = rates.get(code)
-        if value and float(value) > 0:
-            out[code] = float(value)
-    if len(out) < len(CURRENCIES):
-        raise RatesUnavailable("incomplete rates: %s" % sorted(out))
+        if code == "USD":
+            continue
+        try:
+            value = float(raw.get(code))
+        except (TypeError, ValueError):
+            raise RatesUnavailable(f"missing rate for {code}")
+        if not (0 < value < 1_000_000):
+            raise RatesUnavailable(f"bad rate for {code}: {value}")
+        out[code] = value
     return out
+
+
+def _fetch_fxratesapi() -> dict:
+    """FX Rates API: frequent updates, no key, exposes quote timestamp."""
+    data = _http_json(
+        "https://api.fxratesapi.com/latest?base=USD&currencies=USD,EUR,GEL,UAH")
+    if data.get("success") is False or data.get("base") != "USD":
+        raise RatesUnavailable("fxratesapi: bad response")
+    ts = data.get("timestamp") or data.get("date")
+    _check_fresh(_parse_ts(ts), "fxratesapi")
+    return _normalize_rates(data.get("rates") or {})
+
+
+def _fetch_coinbase() -> dict:
+    """Coinbase exchange rates: no key, near-real-time fiat quotes."""
+    data = _http_json("https://api.coinbase.com/v2/exchange-rates?currency=USD")
+    if data.get("errors"):
+        raise RatesUnavailable("coinbase: api errors")
+    rates = (data.get("data") or {}).get("rates") or {}
+    return _normalize_rates(rates)
+
+
+def _fetch_erapi() -> dict:
+    """open.er-api.com: daily reference rates (kept as a fallback)."""
+    data = _http_json("https://open.er-api.com/v6/latest/USD")
+    if data.get("result") != "success":
+        raise RatesUnavailable("open.er-api: api error")
+    _check_fresh(_parse_ts(data.get("time_last_update_unix")), "open.er-api")
+    return _normalize_rates(data.get("rates") or {})
+
+
+def _fetch_currency_api() -> dict:
+    """Fawaz Ahmed currency-api on jsDelivr: daily fallback, no key."""
+    data = _http_json(
+        "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json")
+    _check_fresh(_parse_ts(data.get("date")), "currency-api")
+    rows = data.get("usd") or {}
+    return _normalize_rates({str(k).upper(): v for k, v in rows.items()})
+
+
+_PROVIDERS = (
+    ("fxratesapi", _fetch_fxratesapi),
+    ("coinbase", _fetch_coinbase),
+    ("open.er-api", _fetch_erapi),
+    ("currency-api", _fetch_currency_api),
+)
+
+
+def fetch_rates() -> dict:
+    """Rates per 1 USD from several free APIs, first fresh one wins.
+
+    Primary sources update intraday/hourly; daily providers are only used as
+    fallbacks. Quotes older than MAX_RATE_AGE are rejected when a provider
+    reports its update time.
+    """
+    errors = []
+    for name, provider in _PROVIDERS:
+        try:
+            rates = provider()
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+            log.warning("rates provider %s failed: %s", name, exc)
+            continue
+        if errors:
+            log.warning("rates fallback used: %s (%s)", name, "; ".join(errors))
+        log.info("rates fetched from %s: %s", name, rates)
+        return rates
+    raise RatesUnavailable("; ".join(errors) or "no rate providers")
 
 
 def _round_int(value: Decimal) -> int:
