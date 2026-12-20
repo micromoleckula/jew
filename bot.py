@@ -197,13 +197,22 @@ def menu_keyboard(is_member: bool, currency: str, chat_id=None):
             InlineKeyboardButton("💸 Оплатить долг", callback_data="settle"),
             InlineKeyboardButton("🔗 Привязка", callback_data="link"),
         ])
-    rows.append([
-        InlineKeyboardButton("👥 Участники", callback_data="view:members"),
-        InlineKeyboardButton(f"🌍 Валюта: {currency}", callback_data="view:currency"),
-    ])
-    rows.append([
-        InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
-    ])
+        rows.append([
+            InlineKeyboardButton("📌 Повесить долг", callback_data="debt"),
+            InlineKeyboardButton("👥 Участники", callback_data="view:members"),
+        ])
+        rows.append([
+            InlineKeyboardButton(f"🌍 Валюта: {currency}", callback_data="view:currency"),
+            InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton("👥 Участники", callback_data="view:members"),
+            InlineKeyboardButton(f"🌍 Валюта: {currency}", callback_data="view:currency"),
+        ])
+        rows.append([
+            InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
+        ])
     # NOTE: web_app buttons (inline AND reply-keyboard) are private-chat
     # only in Telegram ("Web app buttons can be used in private chats
     # only"). In groups the Mini App is launched via a direct t.me link
@@ -284,12 +293,22 @@ def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
     return "\n".join(lines), kb
 
 
+def _entry_kind_text(r, names: dict) -> str:
+    if r["kind"] == "settlement":
+        return f"закрытие долга {name_of(names, r['debtor'])}"
+    if r["kind"] == "debt":
+        return f"долг {name_of(names, r['debtor'])} → {name_of(names, r['payer'])}"
+    return f"трата «{r['title']}»"
+
+
 def render_history(st: Store, chat_id: int, viewer_id: int, offset: int, rates: dict):
     currency = viewer_currency(st, chat_id, viewer_id)
     names = name_map(st, chat_id)
     total = st.history_count(chat_id)
+    if total and offset >= total:
+        offset = ((total - 1) // HISTORY_PAGE) * HISTORY_PAGE
     rows = st.history(chat_id, HISTORY_PAGE, offset)
-    lines = [f"🧾 <b>История</b> <i>(суммы {viewer_currency(st, chat_id, viewer_id)})</i>", ""]
+    lines = [f"🧾 <b>История</b> <i>(суммы {currency})</i>", ""]
     if not rows:
         lines.append("Пока пусто. Добавь первую трату кнопкой «➕ Добавить трату».")
     for r in rows:
@@ -299,6 +318,17 @@ def render_history(st: Store, chat_id: int, viewer_id: int, offset: int, rates: 
             lines.append(
                 f"💸 <b>{esc(name_of(names, r['payer']))}</b> закрыл(а) долг "
                 f"<b>{esc(name_of(names, r['debtor']))}</b>: {base_usd} · {when}"
+            )
+        elif r["kind"] == "debt":
+            original = format_money(r["amount_minor"], r["currency"])
+            approx = ""
+            if r["currency"] != currency:
+                approx = f" ≈ {fmt_in(r['amount_base'], currency, rates)}"
+            title = r.get("title") or "Долг"
+            prefix = "📌" if title == "Долг" else f"📌 {esc(title)}:"
+            lines.append(
+                f"{prefix} <b>{esc(name_of(names, r['debtor']))}</b> должен(на) "
+                f"<b>{esc(name_of(names, r['payer']))}</b> — <b>{original}</b>{approx} · {when}"
             )
         else:
             original = format_money(r["amount_minor"], r["currency"])
@@ -312,13 +342,116 @@ def render_history(st: Store, chat_id: int, viewer_id: int, offset: int, rates: 
     page = offset // HISTORY_PAGE
     pages = max(1, (total + HISTORY_PAGE - 1) // HISTORY_PAGE)
     lines.append(f"\nСтраница {page + 1}/{pages}")
+    out_rows = []
+    if total:
+        out_rows.append([InlineKeyboardButton(
+            "🗑 Удалить запись", callback_data=f"del:list:{offset}")])
     buttons = []
     if offset > 0:
         buttons.append(InlineKeyboardButton("⬅️ Раньше", callback_data=f"view:history:{offset - HISTORY_PAGE}"))
     if offset + HISTORY_PAGE < total:
         buttons.append(InlineKeyboardButton("➡️ Позже", callback_data=f"view:history:{offset + HISTORY_PAGE}"))
     buttons.append(InlineKeyboardButton("↩️ Меню", callback_data="menu"))
-    return "\n".join(lines), InlineKeyboardMarkup([buttons])
+    out_rows.append(buttons)
+    return "\n".join(lines), InlineKeyboardMarkup(out_rows)
+
+
+def render_history_delete_list(st: Store, chat_id: int, viewer_id: int, offset: int, rates: dict):
+    names = name_map(st, chat_id)
+    total = st.history_count(chat_id)
+    if total and offset >= total:
+        offset = ((total - 1) // HISTORY_PAGE) * HISTORY_PAGE
+    rows = st.history(chat_id, HISTORY_PAGE, offset)
+    lines = [
+        "🗑 <b>Удалить запись из истории</b>",
+        "",
+        "Выбери запись — она исчезнет, а балансы пересчитаются автоматически.",
+        "",
+    ]
+    if not rows:
+        lines.append("В истории пока нечего удалять.")
+    buttons = []
+    for r in rows:
+        when = datetime.fromtimestamp(r["created_at"]).strftime("%d.%m")
+        desc = _entry_kind_text(r, names)
+        lines.append(f"• №{r['id']} · {esc(desc)} · {when}")
+        buttons.append([InlineKeyboardButton(
+            short(f"🗑 №{r['id']} · {desc}", 56),
+            callback_data=f"del:confirm:{r['id']}:{offset}")])
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton("⬅️ Раньше", callback_data=f"del:list:{offset - HISTORY_PAGE}"))
+    if offset + HISTORY_PAGE < total:
+        nav.append(InlineKeyboardButton("➡️ Позже", callback_data=f"del:list:{offset + HISTORY_PAGE}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton("↩️ Назад к истории", callback_data=f"view:history:{offset}")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def render_history_delete_confirm(st: Store, chat_id: int, viewer_id: int,
+                                  entry_id: int, offset: int, rates: dict):
+    names = name_map(st, chat_id)
+    r = st.get_entry(chat_id, entry_id)
+    if not r:
+        return None, None
+    desc = _entry_kind_text(r, names)
+    desc = desc[:1].upper() + desc[1:]
+    if r["kind"] == "settlement":
+        warn = "Долг вернётся в балансы участников."
+    elif r["kind"] == "debt":
+        warn = "Балансы должника и получателя пересчитаются."
+    else:
+        warn = "Доли участников пересчитаются."
+    text = (
+        f"🗑 <b>Удалить запись №{r['id']}</b>\n\n"
+        f"{esc(desc)}\n\n"
+        f"⚠️ {warn} Действие нельзя отменить."
+    )
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🗑 Да, удалить", callback_data=f"del:yes:{r['id']}:{offset}"),
+        InlineKeyboardButton("↩️ Отмена", callback_data=f"del:list:{offset}"),
+    ]])
+    return text, kb
+
+
+def render_debt_debtor(st: Store, chat_id: int, viewer_id: int, rates: dict):
+    members = st.list_members(chat_id)
+    lines = [
+        "📌 <b>Повесить долг на участника</b>",
+        "",
+        "Долг ляжет только на выбранного человека — остальных это не коснётся.",
+        "Сначала выбери, <b>кто должен</b>:",
+    ]
+    buttons = []
+    for m in members:
+        mark = " (ты)" if m["user_id"] == viewer_id else ""
+        buttons.append([InlineKeyboardButton(
+            f"{member_label(m)}{mark}", callback_data=f"debt:who:{m['user_id']}")])
+    buttons.append([InlineKeyboardButton("↩️ Меню", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def render_debt_creditor(st: Store, chat_id: int, viewer_id: int,
+                         debtor_id: int, rates: dict):
+    members = st.list_members(chat_id)
+    names = name_map(st, chat_id)
+    lines = [
+        "📌 <b>Повесить долг на участника</b>",
+        "",
+        f"Должник: <b>{esc(name_of(names, debtor_id))}</b>",
+        "Теперь выбери, <b>кому он должен</b>:",
+    ]
+    buttons = []
+    for m in members:
+        if m["user_id"] == debtor_id:
+            continue
+        mark = " (ты)" if m["user_id"] == viewer_id else ""
+        buttons.append([InlineKeyboardButton(
+            f"{member_label(m)}{mark}",
+            callback_data=f"debt:cred:{debtor_id}:{m['user_id']}")])
+    buttons.append([InlineKeyboardButton("↩️ Назад", callback_data="debt")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
 def render_members(st: Store, chat_id: int, viewer_id: int, rates: dict):
@@ -388,11 +521,15 @@ INSTRUCTION_TEXT = (
     "<b>5. Оплатить долг 💸</b>\n"
     "Можно погасить свой долг или закрыть долг другого человека (полностью или частично). "
     "Чужой долг списывается как подарок — баланс плательщика не меняется.\n\n"
+    "<b>📌 Повесить долг на участника</b>\n"
+    "Кнопка «📌 Повесить долг»: выбери, кто должен и кому, и сумму — сумма ляжет "
+    "только на выбранного человека, остальных это не коснётся.\n\n"
     "<b>6. Привязка 🔗</b>\n"
     "Привяжи участника к другому: доли привязанного автоматически платит его плательщик "
     "(«платит за двоих»).\n\n"
     "<b>Прочее</b>\n"
-    "🧾 История — последние траты и оплаты. 👥 Участники — состав и кнопка выхода "
+    "🧾 История — последние траты и оплаты; любую запись можно удалить кнопкой "
+    "«🗑 Удалить запись» (балансы пересчитаются). 👥 Участники — состав и кнопка выхода "
     "(выйти можно только при нулевом балансе). Команды: /balance, /join, /help.\n\n"
     "⚙️ Если бот не видит твой ответ на запрос суммы — отвечай <b>реплаем</b> на сообщение бота "
     "или отключи прайваси у @BotFather (/setprivacy → Disable)."
@@ -912,6 +1049,57 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not sent:
             await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
+    elif state.get("step") == "debt_amount":
+        draft = state.get("draft") or {}
+        member = st.get_member(chat.id, user.id)
+        default_currency = (member or {}).get("currency") or "USD"
+        try:
+            minor, code = parse_simple_amount(message.text, default_currency)
+        except ValueError as exc:
+            await message.reply_text(f"⚠️ {exc}")
+            return
+        try:
+            rates = await get_rates(ctx, required=True)
+            amount_base = to_base_cents(minor, code, rates)
+        except RatesUnavailable:
+            await message.reply_text("⚠️ Курсы валют временно недоступны, попробуй чуть позже.")
+            return
+        debtor_id, creditor_id = draft.get("debtor"), draft.get("creditor")
+        if (not debtor_id or not creditor_id or debtor_id == creditor_id
+                or not st.get_member(chat.id, debtor_id)
+                or not st.get_member(chat.id, creditor_id)):
+            await message.reply_text(
+                "⚠️ Участники изменились — начни заново: /jewish → «📌 Повесить долг».")
+            clear_state(st, chat.id, user.id)
+            return
+        st.add_debt(chat.id, creditor_id, debtor_id, user.id, "Долг",
+                    minor, code, amount_base)
+        clear_state(st, chat.id, user.id)
+        names = name_map(st, chat.id)
+        currency = viewer_currency(st, chat.id, user.id)
+        text = (
+            "✅ <b>Долг повешен</b>\n\n"
+            f"📌 <b>{esc(name_of(names, debtor_id))}</b> должен(на) "
+            f"<b>{esc(name_of(names, creditor_id))}</b> — {format_money(minor, code)}"
+            + (f" ≈ {fmt_in(amount_base, currency, rates)}" if code != currency else "")
+            + f"\nБаланс {esc(name_of(names, debtor_id))}: "
+            f"{fmt_signed_in(st.balances(chat.id).get(debtor_id, 0), currency, rates)}"
+        )
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("↩️ Меню /jewish", callback_data="menu")]])
+        sent = False
+        prompt_id = state.get("prompt_message_id")
+        if prompt_id:
+            try:
+                await ctx.application.bot.edit_message_text(
+                    chat_id=chat.id, message_id=prompt_id, text=text,
+                    reply_markup=kb, parse_mode="HTML")
+                sent = True
+            except BadRequest:
+                sent = False
+        if not sent:
+            await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
 
 # -------------------------------------------------------------- callbacks
 async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1019,6 +1207,109 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         text, kb = render_main(st, chat_id, user_id, rates)
         await edit_message(query, text, kb)
         return
+
+    if data == "debt":
+        text, kb = render_debt_debtor(st, chat_id, user_id, rates)
+        await edit_message(query, text, kb)
+        await query.answer()
+        return
+
+    if data.startswith("debt:"):
+        action = data[5:]
+        if action == "cancel":
+            clear_state(st, chat_id, user_id)
+            text, kb = render_main(st, chat_id, user_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer("Отменено")
+            return
+        if action.startswith("who:"):
+            try:
+                debtor_id = int(action.split(":", 1)[1])
+            except ValueError:
+                await alert("Некорректный участник.")
+                return
+            if not st.get_member(chat_id, debtor_id):
+                await alert("Участник не найден в банке.")
+                return
+            if len(st.list_members(chat_id)) < 2:
+                await alert("В банке пока один участник — нужен хотя бы ещё один.")
+                return
+            text, kb = render_debt_creditor(st, chat_id, user_id, debtor_id, rates)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action.startswith("cred:"):
+            parts = action.split(":")
+            if len(parts) != 3:
+                await alert("Некорректный выбор.")
+                return
+            try:
+                debtor_id, creditor_id = int(parts[1]), int(parts[2])
+            except ValueError:
+                await alert("Некорректный выбор.")
+                return
+            if (debtor_id == creditor_id or not st.get_member(chat_id, debtor_id)
+                    or not st.get_member(chat_id, creditor_id)):
+                await alert("Некорректный выбор.")
+                return
+            names = name_map(st, chat_id)
+            currency = viewer_currency(st, chat_id, user_id)
+            text = (
+                f"✏️ <b>Сумма долга</b>\n\n"
+                f"📌 <b>{esc(name_of(names, debtor_id))}</b> → "
+                f"<b>{esc(name_of(names, creditor_id))}</b>\n"
+                f"Напиши сумму одной строкой, например <code>500</code> или "
+                f"<code>20 $</code> (валюта по умолчанию — {currency})."
+            )
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Отмена", callback_data="debt:cancel")]])
+            await edit_message(query, text, kb)
+            set_state(st, chat_id, user_id, {
+                "step": "debt_amount",
+                "draft": {"debtor": debtor_id, "creditor": creditor_id},
+                "prompt_message_id": query.message.message_id})
+            await query.answer()
+            return
+
+    if data.startswith("del:"):
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        offset = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        if action == "list":
+            offset = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            text, kb = render_history_delete_list(st, chat_id, user_id, offset, rates)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "confirm" and len(parts) >= 3:
+            try:
+                entry_id = int(parts[2])
+            except ValueError:
+                await alert("Некорректная запись.")
+                return
+            text, kb = render_history_delete_confirm(
+                st, chat_id, user_id, entry_id, offset, rates)
+            if text is None:
+                await alert("Запись уже удалена.")
+                text, kb = render_history_delete_list(st, chat_id, user_id, offset, rates)
+                await edit_message(query, text, kb)
+                return
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "yes" and len(parts) >= 3:
+            try:
+                entry_id = int(parts[2])
+            except ValueError:
+                await alert("Некорректная запись.")
+                return
+            if st.delete_entry(chat_id, entry_id):
+                await query.answer("🗑 Удалено из истории")
+            else:
+                await alert("Запись уже удалена.")
+            text, kb = render_history(st, chat_id, user_id, offset, rates)
+            await edit_message(query, text, kb)
+            return
 
     if data == "add":
         await query.answer()

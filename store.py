@@ -552,6 +552,72 @@ class Store:
             self._commit()
             return expense_id
 
+    def add_debt(self, chat_id, creditor, debtor, added_by, title,
+                 amount_minor, currency, amount_base) -> int:
+        """Hang a personal debt on one member: debtor owes creditor only."""
+        if int(creditor) == int(debtor):
+            raise ValueError("creditor and debtor must differ")
+        title = (title or "").strip() or "Долг"
+        with self._lock:
+            if self._is_pg:
+                cur = self._exec(
+                    "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
+                    "debtor, amount_minor, currency, amount_base) "
+                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, title, creditor, added_by, debtor, amount_minor,
+                     currency, amount_base),
+                )
+            else:
+                cur = self._exec(
+                    "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
+                    "debtor, amount_minor, currency, amount_base, created_at) "
+                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, title, creditor, added_by, debtor, amount_minor,
+                     currency, amount_base, int(time.time())),
+                )
+            expense_id = int(cur.fetchone()["id"])
+            self._commit()
+            return expense_id
+
+    def get_entry(self, chat_id: int, entry_id: int):
+        """Single history row (expense / settlement / debt) or None."""
+        with self._lock:
+            row = self._exec(
+                "SELECT * FROM expenses WHERE chat_id=? AND id=?",
+                (chat_id, int(entry_id)),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["created_at"] = _epoch(d.get("created_at"))
+            return d
+
+    def delete_entry(self, chat_id: int, entry_id: int) -> bool:
+        """Remove a history entry and its shares/allocations; balances
+        recompute from the remaining rows."""
+        entry_id = int(entry_id)
+        with self._lock:
+            row = self._exec(
+                "SELECT id FROM expenses WHERE chat_id=? AND id=?",
+                (chat_id, entry_id),
+            ).fetchone()
+            if not row:
+                return False
+            self._exec(
+                "DELETE FROM shares WHERE chat_id=? AND expense_id=?",
+                (chat_id, entry_id),
+            )
+            self._exec(
+                "DELETE FROM settlement_allocations WHERE chat_id=? AND expense_id=?",
+                (chat_id, entry_id),
+            )
+            self._exec(
+                "DELETE FROM expenses WHERE chat_id=? AND id=?",
+                (chat_id, entry_id),
+            )
+            self._commit()
+            return True
+
     def balances(self, chat_id: int) -> dict:
         """user_id -> USD cents. Positive: others owe him. Negative: he owes."""
         result: dict[int, int] = {m["user_id"]: 0 for m in self.list_members(chat_id)}
@@ -576,6 +642,13 @@ class Store:
                     for a in allocs:
                         creditor = int(a["creditor"])
                         result[creditor] = result.get(creditor, 0) - int(a["cents"])
+                elif row["kind"] == "debt":
+                    # Manual debt hung on one specific person: creditor is
+                    # owed (positive), debtor owes (negative).
+                    creditor = int(row["payer"])
+                    debtor = int(row["debtor"])
+                    result[creditor] = result.get(creditor, 0) + int(row["amount_base"])
+                    result[debtor] = result.get(debtor, 0) - int(row["amount_base"])
             shares = self._exec(
                 "SELECT debtor, SUM(cents) AS total FROM shares WHERE chat_id=? "
                 "GROUP BY debtor",

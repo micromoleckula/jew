@@ -6,8 +6,9 @@ Vercel's Python runtime loads the module-level ``app`` (FastAPI/ASGI):
   Application from bot.py (personal chat panels, /jewish, notifications).
 - ``GET /`` — the Mini App page (web/index.html). Opened from the panel
   button or the chat Menu Button; per-user screens, no shared flipping.
-- ``GET /api/state``, ``POST /api/join|expense|settle|link|currency|leave``
-  (also unified ``POST /api/action``) — Mini App API. Auth is Telegram
+- ``GET /api/state``, ``POST /api/join|expense|settle|debt|delete|link|currency|leave``
+  (also unified ``POST /api/action``) — Mini App API. ``debt`` hangs a personal
+  debt on one member; ``delete`` removes a history entry and recomputes balances. Auth is Telegram
   signed initData sent as ``Authorization: Bearer <initData>`` (the
   ``X-Telegram-Init-Data`` header is accepted too). No extra env needed
   beyond BOT_TOKEN + DATABASE_URL already used by the bot; the public
@@ -364,6 +365,58 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         await _notify(chat_id, note)
         return {"ok": True}
 
+    if action == "debt":
+        try:
+            debtor_id = int(body.get("debtor_id"))
+            creditor_id = (int(body.get("creditor_id"))
+                           if body.get("creditor_id") is not None else user_id)
+        except Exception:
+            raise ApiError(400, "Выбери, кто должен и кому")
+        if debtor_id == creditor_id:
+            raise ApiError(400, "Должник и получатель должны быть разными людьми")
+        if not st.get_member(chat_id, debtor_id) or not st.get_member(chat_id, creditor_id):
+            raise ApiError(400, "Участник не найден в банке")
+        title = str(body.get("title") or "").strip()[:120] or "Долг"
+        currency = str(body.get("currency") or "USD").upper()
+        if currency not in CURRENCIES:
+            raise ApiError(400, "Неподдерживаемая валюта")
+        minor = _valid_amount_minor(body.get("amount"))
+        rates = await _rates(st, required=True)
+        amount_base = to_base_cents(minor, currency, rates)
+        entry_id = st.add_debt(
+            chat_id, creditor_id, debtor_id, user_id, title, minor, currency,
+            amount_base)
+        note = (f"📌 Долг: <b>{esc(names.get(debtor_id, debtor_id))}</b> → "
+                f"<b>{esc(names.get(creditor_id, creditor_id))}</b> — "
+                f"<b>{format_money(minor, currency)}</b>")
+        if title != "Долг":
+            note += f" · {esc(title)}"
+        await _notify(chat_id, note)
+        return {"ok": True, "entry_id": entry_id}
+
+    if action == "delete":
+        try:
+            entry_id = int(body.get("entry_id"))
+        except Exception:
+            raise ApiError(400, "Не указана запись")
+        entry = st.get_entry(chat_id, entry_id)
+        if not entry:
+            raise ApiError(404, "Запись уже удалена или не найдена")
+        st.delete_entry(chat_id, entry_id)
+        kind = entry.get("kind")
+        if kind == "settlement":
+            what = (f"закрытие долга "
+                    f"{esc(names.get(entry.get('debtor'), entry.get('debtor')))}")
+        elif kind == "debt":
+            what = (f"долг {esc(names.get(entry.get('debtor'), entry.get('debtor')))} → "
+                    f"{esc(names.get(entry.get('payer'), entry.get('payer')))}")
+        else:
+            what = f"трату «{esc(entry.get('title') or '')}»"
+        await _notify(
+            chat_id,
+            f"🗑 <b>{esc(names.get(user_id, user_id))}</b> удалил(а) из истории {what}")
+        return {"ok": True}
+
     if action == "link":
         try:
             who_id = int(body.get("who_id"))
@@ -476,6 +529,16 @@ async def api_expense(request: Request):
 @app.post("/api/settle")
 async def api_settle(request: Request):
     return await _api_action(request, "settle")
+
+
+@app.post("/api/debt")
+async def api_debt(request: Request):
+    return await _api_action(request, "debt")
+
+
+@app.post("/api/delete")
+async def api_delete(request: Request):
+    return await _api_action(request, "delete")
 
 
 @app.post("/api/link")
