@@ -21,6 +21,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -52,6 +53,15 @@ log = logging.getLogger("jewish")
 HISTORY_PAGE = 8
 STATE_TTL = 10 * 60
 STATE_KIND = "fsm"
+# Public base URL of the Mini App (no trailing slash). Set from WEBAPP_URL /
+# APP_URL env or by the webhook layer (app.py) from the request Host.
+WEBAPP_URL = ""
+
+
+def set_webapp_base(url: str = ""):
+    global WEBAPP_URL
+    env_url = (os.environ.get("WEBAPP_URL") or os.environ.get("APP_URL") or "").rstrip("/")
+    WEBAPP_URL = env_url or (url or "").rstrip("/")
 
 
 def load_env(path=".env"):
@@ -154,7 +164,7 @@ async def get_rates(ctx: ContextTypes.DEFAULT_TYPE, required: bool = False):
         return {"USD": 1.0, "EUR": 0.92, "GEL": 2.7, "UAH": 41.0}
 
 
-def menu_keyboard(is_member: bool, currency: str):
+def menu_keyboard(is_member: bool, currency: str, chat_id=None):
     rows = []
     if not is_member:
         rows.append([InlineKeyboardButton("✅ Вступить в общий банк", callback_data="join")])
@@ -176,6 +186,10 @@ def menu_keyboard(is_member: bool, currency: str):
     rows.append([
         InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
     ])
+    if WEBAPP_URL and chat_id is not None:
+        rows.append([InlineKeyboardButton(
+            "🌐 Открыть банк",
+            web_app=WebAppInfo(url=f"{WEBAPP_URL}/?chat_id={chat_id}"))])
     return InlineKeyboardMarkup(rows)
 
 
@@ -207,7 +221,7 @@ def render_main(st: Store, chat_id: int, viewer_id: int, rates: dict):
         lines.append(f"📊 Всего потрачено: {fmt_in(total, currency, rates)}")
     lines.append("")
     lines.append("<i>Траты делятся поровну между участниками. Суммы видны каждому в его валюте.</i>")
-    return "\n".join(lines), menu_keyboard(member is not None, currency)
+    return "\n".join(lines), menu_keyboard(member is not None, currency, chat_id)
 
 
 def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
@@ -869,7 +883,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # Panels are personal: never let a click on someone else's panel
     # change it (or act as for them).
     my_panel = get_user_panel_id(st, chat_id, user_id)
-    if my_panel and query.message.message_id != my_panel:
+    if query.message.message_id != my_panel:
         await alert("Это панель другого участника. Открой свою командой /jewish")
         return
 

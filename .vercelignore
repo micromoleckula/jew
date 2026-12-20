@@ -1,5 +1,4 @@
 nextapp
-web
 .venv
 *.db
 *.db-wal

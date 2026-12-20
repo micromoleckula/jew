@@ -5,7 +5,12 @@
 курс — exchangerate-api, фиксируется в момент записи), позволяет закрыть
 чужой долг и привязывать плательщика («платит за двоих»).
 
-Всё управление — кнопками чат-панели `/jewish`. WebView больше нет.
+Основной интерфейс — Mini App (WebApp): у каждого свой экран внутри Telegram,
+без общей панели и спама в чате. Открывается кнопкой «🌐 Открыть банк» на
+панели `/jewish` или кнопкой «💎 Банк» слева от поля ввода (Menu Button,
+ставится ботом автоматически при первом апдейте в группе). Чат-панель
+`/jewish` остаётся запасным путём, а траты и погашения, сделанные в WebApp,
+бот коротко анонсирует сообщением в группу.
 
 ## Режимы запуска
 
@@ -14,7 +19,7 @@
 | Режим | Когда | База | Как работает |
 |---|---|---|---|
 | Локальный polling | разработка на Маке | SQLite (`jewish.db`) | `python bot.py`, бот сам забирает апдейты |
-| Vercel webhook | прод, круглосуточно | Neon Postgres (`DATABASE_URL`) | `app.py` (ASGI) принимает POST от Telegram |
+| Vercel webhook | прод, круглосуточно | Neon Postgres (`DATABASE_URL`) | `app.py` (FastAPI): webhook бота + Mini App и её API |
 
 Черновики многошаговых сценариев (подтверждение траты, частичная оплата
 долга) лежат в таблице `bot_drafts`, поэтому webhook переживает холодные
@@ -44,10 +49,18 @@ python3 -m venv .venv
 
 ## Деплой на Vercel (Python, из корня репозитория)
 
-Vercel собирает **корень** репозитория: там лежит `app.py` (ASGI-вход
-Python-рантайма), `requirements.txt` и `vercel.json` (регион функций `fra1` —
-рядом с Neon `eu-central-1`). Папка `nextapp/` в бандл не попадает
-(`excludeFiles`), Next-версия больше не деплоится и не нужна.
+Vercel собирает **корень** репозитория: там лежит `app.py` (FastAPI-вход
+Python-рантайма), `requirements.txt`, `vercel.json` (регион функций `fra1` —
+рядом с Neon `eu-central-1`) и страница Mini App `web/index.html`.
+Папка `nextapp/` в бандл не попадает (`.vercelignore`), Next-версия больше
+не деплоится и не нужна.
+
+Авторизация Mini App — подписанный Telegram-токен (initData), который
+фронт шлёт как `Authorization: Bearer <initData>` (заголовок
+`X-Telegram-Init-Data` тоже принимается); сервер проверяет подпись
+токеном бота. Отдельных секретов не нужно: публичный адрес для кнопок
+WebApp бот берёт из Host webhook-запроса (env `WEBAPP_URL`/`APP_URL`
+по-прежнему можно задать для явного оверрайда).
 
 1. **Проект Vercel:** Settings → General → **Root Directory = корень (`nextapp` убрать)** → Save.
 2. **Environment Variables (Production):**
@@ -56,8 +69,8 @@ Python-рантайма), `requirements.txt` и `vercel.json` (регион фу
    - опционально `TELEGRAM_WEBHOOK_SECRET` — случайная строка, сверяется с заголовком Telegram;
    - опционально `MAX_MEMBERS=5`.
 3. **Deploy.** Билд должен найти Python-entrypoint `app.py` и задеплоить
-   функцию. Проверка: `https://<домен>/` отдаёт `{"ok": true, ...}`,
-   `GET /api/telegram` — 405.
+   функцию. Проверка: `GET /api/health` отдаёт `{"ok": true, ...}`,
+   `GET /` — страницу Mini App, `GET /api/telegram` — 405.
 4. **Webhook** (один раз; polling локально при этом должен быть остановлен —
    с одним токеном одновременно живут только polling ИЛИ webhook):
 

@@ -260,7 +260,10 @@ function toast(msg, ok) {
 async function api(path, method, body) {
   const headers = { "Content-Type": "application/json" };
   const initData = (tg && tg.initData) || "";
-  if (initData) headers["X-Telegram-Init-Data"] = initData;
+  if (initData) {
+    headers["Authorization"] = "Bearer " + initData;
+    headers["X-Telegram-Init-Data"] = initData;
+  }
   if (DEV_USER) headers["X-Dev-User-Id"] = DEV_USER;
   const res = await fetch(path, {
     method: method || "GET",
