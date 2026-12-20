@@ -46,7 +46,7 @@ _ptb_app = None
 _store: Store | None = None
 _init_lock: asyncio.Lock | None = None
 _public_base = ""
-_menu_button_chats: set[int] = set()
+_menu_button_set = False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INDEX_PATH = os.path.join(BASE_DIR, "web", "index.html")
@@ -471,19 +471,16 @@ async def telegram_webhook(request: Request):
     try:
         ptb_app = await _ensure_initialized()
         update = Update.de_json(payload, ptb_app.bot)
-        chat = update.effective_chat
-        if (
-            base and chat is not None
-            and chat.type in ("group", "supergroup")
-            and chat.id not in _menu_button_chats
-        ):
-            _menu_button_chats.add(chat.id)
+        # Default menu button (per-chat buttons are private-chat only);
+        # group entry is the reply-keyboard button from bot.py.
+        global _menu_button_set
+        if base and not _menu_button_set:
+            _menu_button_set = True
             try:
                 await ptb_app.bot.set_chat_menu_button(
-                    chat_id=chat.id,
                     menu_button=MenuButtonWebApp(
                         text="💎 Банк",
-                        web_app=WebAppInfo(url=f"{base}/?chat_id={chat.id}")),
+                        web_app=WebAppInfo(url=f"{base}/")),
                 )
             except Exception:
                 log.warning("set_chat_menu_button failed", exc_info=True)
