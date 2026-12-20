@@ -29,7 +29,13 @@ import os
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from telegram import MenuButtonWebApp, Update, WebAppInfo
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MenuButtonWebApp,
+    Update,
+    WebAppInfo,
+)
 
 import bot as botmod
 from bot import build_application, esc, get_token, load_env, make_store, post_init, set_webapp_base
@@ -217,8 +223,13 @@ async def _notify(chat_id: int, text: str):
     """Best-effort short chat notification about a Mini App action."""
     try:
         ptb_app = await _ensure_initialized()
+        kb = None
+        if botmod.BOT_USERNAME:
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+                "🌐 Открыть банк",
+                url=f"https://t.me/{botmod.BOT_USERNAME}?startapp={botmod.webapp_start_param(chat_id)}")]])
         await ptb_app.bot.send_message(
-            chat_id=chat_id, text=text, parse_mode="HTML")
+            chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         log.exception("group notification failed")
 
@@ -316,8 +327,8 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             chat_id, payer_id, user_id, title, minor, currency, amount_base)
         await _notify(
             chat_id,
-            f"🛒 <b>{esc(names.get(payer_id, payer_id))}</b> оплатил(а) "
-            f"«{esc(title)}» — {format_money(minor, currency)}")
+            f"🛒 <b>{esc(names.get(payer_id, payer_id))}</b> добавил(а) трату "
+            f"«{esc(title)}» — <b>{format_money(minor, currency)}</b>")
         return {"ok": True, "expense_id": expense_id}
 
     if action == "settle":
@@ -343,11 +354,14 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             if amount_base > debt:
                 raise ApiError(400, "Сумма больше долга")
         st.add_settlement(chat_id, payer_id, debtor_id, amount_base)
-        await _notify(
-            chat_id,
-            f"💸 <b>{esc(names.get(payer_id, payer_id))}</b> закрыл(а) долг "
-            f"<b>{esc(names.get(debtor_id, debtor_id))}</b> — "
-            f"{format_money(amount_base, 'USD')}")
+        paid = format_money(amount_base, "USD")
+        if payer_id == debtor_id:
+            note = (f"💸 <b>{esc(names.get(payer_id, payer_id))}</b> "
+                    f"закрыл(а) свой долг — <b>{paid}</b>")
+        else:
+            note = (f"🎁 <b>{esc(names.get(payer_id, payer_id))}</b> погасил(а) долг "
+                    f"<b>{esc(names.get(debtor_id, debtor_id))}</b> — <b>{paid}</b>")
+        await _notify(chat_id, note)
         return {"ok": True}
 
     if action == "link":

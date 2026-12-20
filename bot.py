@@ -21,6 +21,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -221,28 +222,29 @@ def render_main(st: Store, chat_id: int, viewer_id: int, rates: dict):
     member = st.get_member(chat_id, viewer_id)
     currency = viewer_currency(st, chat_id, viewer_id)
     lines = [
-        "💎 <b>/jewish — общий банк</b>",
-        f"👥 Участников: {len(members)}/{st.max_members}",
+        "💎 <b>Общий банк</b>" + (f" · {esc(bank['title'])}" if bank.get("title") else ""),
+        f"👥 В банке: {len(members)}/{st.max_members}",
     ]
-    if bank.get("title"):
-        lines.append(f"💬 {esc(bank['title'])}")
     if member:
         bal = st.balances(chat_id).get(viewer_id, 0)
         lines.append(f"💼 Твой баланс: <b>{fmt_signed_in(bal, currency, rates)}</b>")
         if bal > 0:
             lines.append("Тебе должны — ты в плюсе 🙂")
         elif bal < 0:
-            lines.append("Ты должен банку — можно закрыть кнопкой «Оплатить долг»")
+            lines.append("Ты должен банку — закрой кнопкой «💸 Оплатить долг»")
         else:
             lines.append("Всё в ноль 🎉")
     else:
         lines.append("")
-        lines.append("Ты пока не в банке. Нажми «Вступить», когда будешь готов(а) делить траты с остальными.")
+        lines.append("👋 Ты ещё не в банке. Нажми «✅ Вступить в общий банк» — и новые траты поделятся и на тебя.")
     total = st.total_expenses_base(chat_id)
     if total:
         lines.append(f"📊 Всего потрачено: {fmt_in(total, currency, rates)}")
     lines.append("")
-    lines.append("<i>Траты делятся поровну между участниками. Суммы видны каждому в его валюте.</i>")
+    if WEBAPP_URL or BOT_USERNAME:
+        lines.append("<i>🌐 Удобнее всего — в Mini App: кнопка «🌐 Открыть банк» ниже или «💎 Банк» в меню бота.</i>")
+    else:
+        lines.append("<i>Траты делятся поровну между участниками. Суммы видны каждому в его валюте.</i>")
     return "\n".join(lines), menu_keyboard(member is not None, currency, chat_id)
 
 
@@ -364,7 +366,10 @@ def render_currency(st: Store, chat_id: int, viewer_id: int):
 
 
 INSTRUCTION_TEXT = (
-    "📖 <b>Инструкция — общий банк /jewish</b>\n\n"
+    "📖 <b>Как работает общий банк</b>\n\n"
+    "🌐 <b>Самый удобный способ — Mini App.</b> На панели /jewish нажми "
+    "«🌐 Открыть банк» (или кнопку «💎 Банк» в меню бота): там в одном экране "
+    "траты, балансы, долги, привязки и история, а суммы показаны в твоей валюте.\n\n"
     "<b>1. Вступи в банк</b>\n"
     "На панели /jewish нажми «✅ Вступить в общий банк» (в банке до 5 человек). "
     "С этого момента новые траты делятся и на тебя.\n\n"
@@ -735,6 +740,27 @@ def render_link_payer(st: Store, chat_id: int, who_id: int):
 # ---------------------------------------------------------------- commands
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
+    if getattr(chat, "type", "") == "private":
+        kb = None
+        if WEBAPP_URL:
+            # web_app inline buttons are allowed in private chats.
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+                "💎 Открыть банк", web_app=WebAppInfo(url=f"{WEBAPP_URL}/"))]])
+        lines = [
+            "👋 <b>Привет! Я помогаю делить общие траты.</b>",
+            "",
+            "Добавь меня в группу и напиши там <code>/jewish</code> — "
+            "все участники вступят в общий банк, а я буду считать, кто кому сколько должен.",
+            "",
+            "🧾 Траты делятся поровну, суммы каждый видит в своей валюте "
+            "(USD, EUR, GEL, UAH), а долг можно закрыть за себя или за другого.",
+        ]
+        if kb:
+            lines.append("")
+            lines.append("Открыть свои банки можно кнопкой ниже или «💎 Банк» в меню.")
+        await update.effective_message.reply_text(
+            "\n".join(lines), reply_markup=kb, parse_mode="HTML")
+        return
     store(ctx).ensure_bank(chat.id, chat.title)
     await show_panel(ctx, chat.id, update.effective_user.id, "main")
 
@@ -751,7 +777,9 @@ async def cmd_jewish(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             draft, rates = await build_expense_draft(ctx, chat.id, user.id, args)
         except ValueError as exc:
             await update.effective_message.reply_text(
-                f"⚠️ {exc}\n\nПример: <code>/jewish Продукты 120 GEL</code>",
+                f"🤔 Не разобрал трату: {esc(str(exc))}\n\n"
+                "Пиши так: <code>/jewish Продукты 120 GEL</code>\n"
+                "Или открой Mini App — кнопка «🌐 Открыть банк» на панели.",
                 parse_mode="HTML")
             return
         except RatesUnavailable:
