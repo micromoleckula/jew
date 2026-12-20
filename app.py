@@ -127,11 +127,11 @@ def _auth(request: Request):
         parsed = validate_init_data(init_data, token)
         if not parsed:
             raise ApiError(401, "Неподписанный запрос Telegram")
-        return parsed["user"], parsed.get("chat")
+        return parsed["user"], parsed.get("chat"), parsed.get("start_param") or ""
     dev_user_id = os.environ.get("WEBAPP_DEV_USER_ID", "")
     dev_header = request.headers.get("x-dev-user-id", "")
     if dev_user_id and dev_header and dev_header == str(dev_user_id):
-        return {"id": int(dev_header), "first_name": "Dev"}, None
+        return {"id": int(dev_header), "first_name": "Dev"}, None, ""
     raise ApiError(401, "Открой это в Telegram (Web App)")
 
 
@@ -147,8 +147,32 @@ def _chat_id(body=None, query=None) -> int:
         raise ApiError(400, "Не указан chat_id")
 
 
-def _check_chat(init_chat, chat_id: int):
-    if init_chat and init_chat.get("id") and int(init_chat["id"]) != chat_id:
+def _decode_start_param(value):
+    """t.me startapp value -> chat_id (mirrors webapp_start_param in bot.py)."""
+    if not value:
+        return None
+    value = str(value).strip()
+    try:
+        if value[0] == "g" and value[1:].isdigit():
+            return -int(value[1:])
+        if value[0] == "p" and value[1:].isdigit():
+            return int(value[1:])
+        return int(value)
+    except Exception:
+        return None
+
+
+def _check_chat(init_chat, start_param, chat_id: int):
+    # A group launch pins the bank; a t.me startapp launch pins it via the
+    # signed start_param. A Menu Button launch in DM pins neither — the
+    # client then picks from /api/state's bank list (memberships only).
+    if init_chat and init_chat.get("id") and init_chat.get("type") in (
+            "group", "supergroup", "channel"):
+        if int(init_chat["id"]) != chat_id:
+            raise ApiError(403, "Чат не совпадает с запуском Web App")
+        return
+    pinned = _decode_start_param(start_param)
+    if pinned is not None and pinned != chat_id:
         raise ApiError(403, "Чат не совпадает с запуском Web App")
 
 
@@ -385,9 +409,16 @@ async def index():
 async def api_state(request: Request):
     try:
         st = _get_store()
-        user, init_chat = _auth(request)
+        user, init_chat, start_param = _auth(request)
+        if not request.query_params.get("chat_id"):
+            # Launched without a chat context (e.g. Menu Button): let the
+            # client pick one of the banks this user belongs to.
+            return {
+                "needs_bank": True,
+                "banks": st.list_user_banks(int(user["id"])),
+            }
         chat_id = _chat_id(query=request.query_params)
-        _check_chat(init_chat, chat_id)
+        _check_chat(init_chat, start_param, chat_id)
         st.ensure_bank(chat_id, (init_chat or {}).get("title"))
         rates = await _rates(st)
         return _state_payload(st, chat_id, user, rates)
@@ -403,9 +434,9 @@ async def _api_action(request: Request, action: str | None):
         if not isinstance(body, dict):
             raise ApiError(400, "Некорректный JSON")
         st = _get_store()
-        user, init_chat = _auth(request)
+        user, init_chat, start_param = _auth(request)
         chat_id = _chat_id(body=body)
-        _check_chat(init_chat, chat_id)
+        _check_chat(init_chat, start_param, chat_id)
         return await _do_action(st, action or str(body.get("action") or ""), chat_id, user, body)
     except ApiError as exc:
         return JSONResponse({"error": exc.message}, status_code=exc.status)
@@ -472,7 +503,7 @@ async def telegram_webhook(request: Request):
         ptb_app = await _ensure_initialized()
         update = Update.de_json(payload, ptb_app.bot)
         # Default menu button (per-chat buttons are private-chat only);
-        # group entry is the reply-keyboard button from bot.py.
+        # group entry is the t.me startapp link button in the panel.
         global _menu_button_set
         if base and not _menu_button_set:
             _menu_button_set = True

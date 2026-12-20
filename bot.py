@@ -20,10 +20,7 @@ from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
     Update,
-    WebAppInfo,
 )
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -64,6 +61,24 @@ def set_webapp_base(url: str = ""):
     global WEBAPP_URL
     env_url = (os.environ.get("WEBAPP_URL") or os.environ.get("APP_URL") or "").rstrip("/")
     WEBAPP_URL = env_url or (url or "").rstrip("/")
+
+
+BOT_USERNAME = ""
+
+
+def set_bot_username(name: str = ""):
+    global BOT_USERNAME
+    BOT_USERNAME = (name or "").lstrip("@")
+
+
+def webapp_start_param(chat_id: int) -> str:
+    """Encode chat_id for t.me ?startapp= (allowed: A-Za-z0-9_-).
+
+    Group ids are negative (-100...); a leading '-' is fragile in links,
+    so encode as g<abs> for groups and p<id> otherwise. The Mini App
+    decodes both this form and a raw signed integer.
+    """
+    return f"g{abs(int(chat_id))}" if int(chat_id) < 0 else f"p{int(chat_id)}"
 
 
 def load_env(path=".env"):
@@ -188,9 +203,15 @@ def menu_keyboard(is_member: bool, currency: str, chat_id=None):
     rows.append([
         InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
     ])
-    # NOTE: an inline web_app button is rejected by Telegram in group chats
-    # (Button_type_invalid) — the Mini App is launched from the reply
-    # keyboard button below the input instead (see ensure_webapp_keyboard).
+    # NOTE: web_app buttons (inline AND reply-keyboard) are private-chat
+    # only in Telegram ("Web app buttons can be used in private chats
+    # only"). In groups the Mini App is launched via a direct t.me link
+    # with startapp=<chat_id> (requires Main Mini App set at BotFather)
+    # or via the bot Menu Button.
+    if BOT_USERNAME and chat_id is not None:
+        rows.append([InlineKeyboardButton(
+            "🌐 Открыть банк",
+            url=f"https://t.me/{BOT_USERNAME}?startapp={webapp_start_param(chat_id)}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -401,35 +422,6 @@ async def edit_message(query_or_message, text, kb):
             raise
 
 
-async def ensure_webapp_keyboard(ctx, chat_id: int):
-    """Send the reply-keyboard Mini App button once per chat.
-
-    Inline web_app buttons are private-chat only, but a KeyboardButton with
-    web_app works in groups and opens the Mini App with this chat's id.
-    The flag lives in bot_drafts (chat_id, user 0) so it survives restarts.
-    """
-    if not WEBAPP_URL:
-        return
-    st = store(ctx)
-    if st.get_draft(chat_id, 0, "webapp_kb"):
-        return
-    kb = ReplyKeyboardMarkup(
-        [[KeyboardButton(
-            "💎 Открыть банк",
-            web_app=WebAppInfo(url=f"{WEBAPP_URL}/?chat_id={chat_id}"))]],
-        resize_keyboard=True,
-    )
-    try:
-        await ctx.application.bot.send_message(
-            chat_id=chat_id,
-            text="⌨️ Внизу появилась кнопка «💎 Открыть банк» — общий банк в Mini App.",
-            reply_markup=kb,
-        )
-        st.set_draft(chat_id, 0, "webapp_kb", {"sent": True})
-    except Exception:
-        log.warning("webapp keyboard send failed", exc_info=True)
-
-
 async def show_panel(ctx, chat_id: int, viewer_id: int, screen="main", offset=0):
     st = store(ctx)
     st.ensure_bank(chat_id, None)
@@ -446,7 +438,6 @@ async def show_panel(ctx, chat_id: int, viewer_id: int, screen="main", offset=0)
         text, kb = render_instruction()
     else:
         text, kb = render_main(st, chat_id, viewer_id, rates)
-    await ensure_webapp_keyboard(ctx, chat_id)
     bot = ctx.application.bot
     panel_id = get_user_panel_id(st, chat_id, viewer_id)
     if panel_id:
@@ -1190,6 +1181,7 @@ async def on_error(update, ctx):
 
 
 async def post_init(app: Application):
+    set_bot_username(app.bot.username)
     await app.bot.set_my_commands([
         BotCommand("jewish", "Панель общего банка"),
         BotCommand("add", "Добавить трату: /add Продукты 120 GEL"),

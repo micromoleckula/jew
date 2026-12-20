@@ -85,6 +85,14 @@
 <div id="loading" class="center hint">Загружаю банк…</div>
 <div id="errorBox" class="card" hidden></div>
 
+<div id="bankPicker" hidden>
+  <div class="card center">
+    <h1>💎 Твои банки</h1>
+    <p class="hint">Выбери общий банк:</p>
+    <div id="bankList"></div>
+  </div>
+</div>
+
 <div id="joinScreen" hidden>
   <div class="card center">
     <h1>💎 /jewish — общий банк</h1>
@@ -213,8 +221,21 @@ if (tg) {
 }
 const params = new URLSearchParams(location.search);
 const DEV_USER = params.get("dev_user") || "";
+
+function decodeStartParam(v) {
+  if (!v) return "";
+  v = String(v).trim();
+  if (v[0] === "g" && /^\d+$/.test(v.slice(1))) return "-" + v.slice(1);
+  if (v[0] === "p" && /^\d+$/.test(v.slice(1))) return v.slice(1);
+  return /^-?\d+$/.test(v) ? v : "";
+}
+function initChatId() {
+  const c = tg && tg.initDataUnsafe && tg.initDataUnsafe.chat;
+  return c && c.id && c.type !== "private" ? String(c.id) : "";
+}
 let CHAT_ID = params.get("chat_id")
-  || (tg && tg.initDataUnsafe && tg.initDataUnsafe.chat && tg.initDataUnsafe.chat.id)
+  || decodeStartParam(tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param)
+  || initChatId()
   || "";
 
 const SYMBOLS = { USD: "$", EUR: "€", GEL: "₾", UAH: "₴" };
@@ -289,10 +310,44 @@ function bindChips(elId, onPick) {
 }
 
 async function load() {
-  if (!CHAT_ID) throw new Error("Открой WebView из панели /jewish в групповом чате");
+  if (!CHAT_ID) {
+    // Launched without a bank (Menu Button): offer my memberships.
+    const boot = await api("/api/state");
+    if (boot.needs_bank) {
+      const banks = boot.banks || [];
+      if (banks.length === 1) {
+        CHAT_ID = String(banks[0].chat_id);
+      } else if (banks.length > 1) {
+        document.getElementById("loading").hidden = true;
+        document.getElementById("joinScreen").hidden = true;
+        document.getElementById("mainScreen").hidden = true;
+        document.getElementById("bankPicker").hidden = false;
+        document.getElementById("bankList").innerHTML = banks.map(b =>
+          `<button class="primary" data-bank="${esc(b.chat_id)}">${esc(b.title || "Общий банк")}</button>`
+        ).join("");
+        document.querySelectorAll("[data-bank]").forEach(btn => {
+          btn.addEventListener("click", async () => {
+            CHAT_ID = btn.dataset.bank;
+            document.getElementById("bankPicker").hidden = true;
+            document.getElementById("loading").hidden = false;
+            try { await load(); }
+            catch (e) {
+              document.getElementById("loading").hidden = true;
+              const box = document.getElementById("errorBox");
+              box.hidden = false; box.textContent = "⚠️ " + e.message;
+            }
+          });
+        });
+        return;
+      } else {
+        throw new Error("Ты пока не состоишь ни в одном банке. В группе нажми /jewish и «Вступить в общий банк», затем открой банк кнопкой «🌐 Открыть банк» на панели.");
+      }
+    }
+  }
   S = await api("/api/state?chat_id=" + encodeURIComponent(CHAT_ID));
   document.getElementById("loading").hidden = true;
   document.getElementById("errorBox").hidden = true;
+  document.getElementById("bankPicker").hidden = true;
   if (!S.is_member) {
     document.getElementById("joinScreen").hidden = false;
     document.getElementById("mainScreen").hidden = true;

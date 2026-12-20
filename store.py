@@ -299,6 +299,17 @@ class Store:
             ).fetchone()
             return _member(row)
 
+    def list_user_banks(self, user_id: int):
+        """Banks (chat_id/title) where this user is a member."""
+        with self._lock:
+            rows = self._exec(
+                "SELECT b.chat_id AS chat_id, b.title AS title FROM banks b "
+                "JOIN members m ON m.chat_id = b.chat_id WHERE m.user_id=? "
+                "ORDER BY b.chat_id",
+                (user_id,),
+            ).fetchall()
+            return [{"chat_id": int(r["chat_id"]), "title": r["title"]} for r in rows]
+
     def join(self, chat_id: int, user_id: int, username, display_name):
         with self._lock:
             existing = self.get_member(chat_id, user_id)

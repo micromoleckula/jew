@@ -71,7 +71,9 @@ def validate_init_data(init_data: str, token: str):
         chat = json.loads(data["chat"]) if data.get("chat") else None
     except Exception:
         chat = None
-    return {"user": user, "chat": chat}
+    # start_param is part of the signed payload (t.me ?startapp= launch);
+    # callers may pin the target bank to it.
+    return {"user": user, "chat": chat, "start_param": data.get("start_param") or ""}
 
 
 def get_rates_sync(st: Store, required: bool = False):
