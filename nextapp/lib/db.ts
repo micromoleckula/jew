@@ -73,6 +73,15 @@ export async function setPanelMessageId(chatId: number, messageId: number) {
   await q`UPDATE banks SET panel_message_id = ${messageId} WHERE chat_id = ${chatId}`;
 }
 
+export async function getAccessCodeHash(chatId: number): Promise<string | null> {
+  const rows = await q`SELECT access_code_hash FROM banks WHERE chat_id = ${chatId}`;
+  return rows[0]?.access_code_hash ?? null;
+}
+
+export async function setAccessCodeHash(chatId: number, hash: string) {
+  await q`UPDATE banks SET access_code_hash = ${hash} WHERE chat_id = ${chatId}`;
+}
+
 // ---- members -----------------------------------------------------------
 export async function listMembers(chatId: number): Promise<Member[]> {
   const rows = await q`SELECT * FROM members WHERE chat_id = ${chatId}

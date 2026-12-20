@@ -72,6 +72,15 @@ export default function Page() {
   const [settleAmount, setSettleAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
+  // standalone browser login (no Telegram)
+  const [showLogin, setShowLogin] = useState(false);
+  const [loginChatId, setLoginChatId] = useState("");
+  const [loginCode, setLoginCode] = useState("");
+  const [loginMembers, setLoginMembers] = useState<{ id: number; name: string }[] | null>(null);
+  const [loginPick, setLoginPick] = useState<string>("");
+  const [loginName, setLoginName] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [accessCodeInput, setAccessCodeInput] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [ui, setUi] = useState<UiState>({
     expCurrency: "USD",
@@ -123,8 +132,17 @@ export default function Page() {
       parseInt(params.get("chat_id") || "", 10) ||
       tgNow?.initDataUnsafe?.chat?.id ||
       null;
-    if (!cid) throw new Error("Открой WebView из панели /jewish в групповом чате");
+    if (!cid) {
+      if (!tgNow?.initData) {
+        setShowLogin(true);
+        setLoginChatId(params.get("chat_id") || "");
+        return null;
+      }
+      throw new Error("Открой WebView из панели /jewish в групповом чате");
+    }
     setChatId(cid);
+    setLoginChatId(String(cid));
+    setShowLogin(false);
     const state = (await api(`/api/state?chat_id=${cid}`)) as BankState;
     setS(state);
     if (state.is_member && state.viewer.currency) {
@@ -161,7 +179,13 @@ export default function Page() {
       }
     }
     load()
-      .catch((e) => setError(e?.message || String(e)))
+      .catch((e) => {
+        if (!window.Telegram?.WebApp?.initData) {
+          setShowLogin(true);
+        } else {
+          setError(e?.message || String(e));
+        }
+      })
       .finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -214,6 +238,119 @@ export default function Page() {
       </div>
     );
   }
+  if (showLogin && !S) {
+    const loginChatNum = parseInt(loginChatId, 10);
+    const doAccessInfo = async () => {
+      setLoginError("");
+      if (!Number.isFinite(loginChatNum)) {
+        setLoginError("Введи ID группы (отрицательное число из ссылки на чат)");
+        return;
+      }
+      setBusy(true);
+      try {
+        const data = await api("/api/action", "POST", {
+          action: "access_info",
+          chat_id: loginChatNum,
+          code: loginCode,
+        });
+        setLoginMembers(data.members || []);
+        setLoginPick(data.members?.length ? String(data.members[0].id) : "new");
+      } catch (e: any) {
+        setLoginError(e?.message || String(e));
+        setLoginMembers(null);
+      } finally {
+        setBusy(false);
+      }
+    };
+    const doLogin = async () => {
+      setLoginError("");
+      if (loginPick === "new" && !loginName.trim()) {
+        setLoginError("Укажи своё имя");
+        return;
+      }
+      setBusy(true);
+      try {
+        await api("/api/action", "POST", {
+          action: "web_login",
+          chat_id: loginChatNum,
+          code: loginCode,
+          join: loginPick === "new",
+          user_id: loginPick === "new" ? undefined : parseInt(loginPick, 10),
+          name: loginPick === "new" ? loginName.trim() : undefined,
+        });
+        setShowLogin(false);
+        setLoginMembers(null);
+        await load();
+      } catch (e: any) {
+        setLoginError(e?.message || String(e));
+      } finally {
+        setBusy(false);
+      }
+    };
+    return (
+      <div className="card">
+        <h1>💎 /jewish — вход с браузера</h1>
+        <p className="hint">
+          Работает и без Telegram: введи ID группы и код доступа (его задаёт любой участник в
+          Telegram WebView: Балансы → Код доступа), затем выбери себя или вступи с именем.
+        </p>
+        <label className="field">
+          ID группы
+          <input
+            type="text"
+            value={loginChatId}
+            onChange={(e) => setLoginChatId(e.target.value)}
+            placeholder="-1001234567890"
+            inputMode="text"
+          />
+        </label>
+        <label className="field">
+          Код доступа
+          <input
+            type="password"
+            value={loginCode}
+            onChange={(e) => setLoginCode(e.target.value)}
+            placeholder="4–8 цифр"
+            inputMode="numeric"
+          />
+        </label>
+        {loginError && (
+          <div className="hint neg" style={{ marginTop: 8 }}>
+            ⚠️ {loginError}
+          </div>
+        )}
+        <button className="primary" disabled={busy} onClick={doAccessInfo}>
+          Продолжить
+        </button>
+        {loginMembers && (
+          <>
+            <label className="field">Кто ты?</label>
+            <select value={loginPick} onChange={(e) => setLoginPick(e.target.value)}>
+              {loginMembers.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+              <option value="new">Новый участник</option>
+            </select>
+            {loginPick === "new" && (
+              <input
+                type="text"
+                value={loginName}
+                onChange={(e) => setLoginName(e.target.value)}
+                placeholder="Твоё имя"
+                maxLength={60}
+              />
+            )}
+            <button className="primary" disabled={busy} onClick={doLogin}>
+              Войти
+            </button>
+          </>
+        )}
+      </div>
+    );
+  }
+
   if (!S) return null;
 
   if (!S.is_member) {
@@ -402,6 +539,52 @@ export default function Page() {
             <div className="hint" style={{ marginTop: 6 }}>
               Суммы у каждого свои — каждый выбирает валюту для себя.
             </div>
+          </div>
+          <div className="card">
+            <h2>🔐 Код доступа для браузера</h2>
+            <div className="hint">
+              Сайт работает и без Telegram: по ссылке с ID группы + этот код друзья входят в
+              обычном браузере (выбрать себя или вступить с именем). Telegram останется просто
+              одним из способов входа.
+            </div>
+            <input
+              type="password"
+              value={accessCodeInput}
+              onChange={(e) => setAccessCodeInput(e.target.value)}
+              placeholder="Новый код (4–8 цифр)"
+              inputMode="numeric"
+            />
+            <button
+              className="primary"
+              disabled={busy}
+              onClick={() => {
+                if (!/^\d{4,8}$/.test(accessCodeInput.trim())) {
+                  return toast("Код — от 4 до 8 цифр", false);
+                }
+                guard(async () => {
+                  await api("/api/action", "POST", {
+                    action: "set_code",
+                    chat_id: chatId,
+                    code: accessCodeInput.trim(),
+                  });
+                  setAccessCodeInput("");
+                }, "🔐 Код доступа задан");
+              }}
+            >
+              Задать код
+            </button>
+            {!tg?.initData && (
+              <button
+                className="danger-outline"
+                disabled={busy}
+                onClick={async () => {
+                  await api("/api/action", "POST", { action: "logout", chat_id: chatId }).catch(() => {});
+                  window.location.reload();
+                }}
+              >
+                Выйти (сбросить вход в браузере)
+              </button>
+            )}
           </div>
           <div className="card">
             <h2>💰 Балансы</h2>

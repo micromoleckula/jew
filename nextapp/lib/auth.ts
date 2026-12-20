@@ -58,6 +58,64 @@ export function validateInitData(initData: string, token: string): AuthedUser | 
   }
 }
 
+// ---- standalone browser login (access code + signed session cookie) -----
+export function sessionSecret(): string {
+  return process.env.AUTH_SECRET || process.env.BOT_TOKEN || "";
+}
+
+export function hashAccessCode(code: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(code, salt, 32).toString("hex");
+  return `${salt}:${hash}`;
+}
+
+export function verifyAccessCode(code: string, stored: string): boolean {
+  const [salt, hash] = (stored || "").split(":");
+  if (!salt || !hash) return false;
+  const calc = crypto.scryptSync(code, salt, 32);
+  const buf = Buffer.from(hash, "hex");
+  return calc.length === buf.length && crypto.timingSafeEqual(calc, buf);
+}
+
+const SESSION_MAX_AGE = 30 * 86400;
+
+export function createSessionToken(userId: number, chatId: number): string {
+  const secret = sessionSecret();
+  if (!secret) throw new HttpError(503, "Не задан AUTH_SECRET (или BOT_TOKEN) для входа с браузера");
+  const payload = Buffer.from(
+    JSON.stringify({ uid: userId, chat: chatId, exp: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", secret).update(payload).digest("hex");
+  return `${payload}.${sig}`;
+}
+
+export function parseSessionToken(token: string): { userId: number; chatId: number } | null {
+  const secret = sessionSecret();
+  if (!secret || !token) return null;
+  const [payload, sig] = token.split(".");
+  if (!payload || !sig) return null;
+  const calc = crypto.createHmac("sha256", secret).update(payload).digest("hex");
+  const a = Buffer.from(calc);
+  const b = Buffer.from(sig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!data.uid || !data.chat || data.exp < Math.floor(Date.now() / 1000)) return null;
+    return { userId: Number(data.uid), chatId: Number(data.chat) };
+  } catch {
+    return null;
+  }
+}
+
+function cookieValue(req: Request, name: string): string {
+  const header = req.headers.get("cookie") || "";
+  for (const part of header.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return rest.join("=");
+  }
+  return "";
+}
+
 export function authenticate(req: Request): AuthedUser {
   const initData = req.headers.get("x-telegram-init-data") || "";
   const token = process.env.BOT_TOKEN || "";
@@ -66,12 +124,19 @@ export function authenticate(req: Request): AuthedUser {
     if (!parsed) throw new HttpError(401, "Неподписанный запрос Telegram");
     return parsed;
   }
+  const session = parseSessionToken(cookieValue(req, "jewish_session"));
+  if (session) {
+    return {
+      user: { id: session.userId },
+      chat: { id: session.chatId },
+    };
+  }
   const devId = req.headers.get("x-dev-user-id") || "";
   const expectedDev = process.env.WEBAPP_DEV_USER_ID || "";
   if (expectedDev && devId && devId === expectedDev) {
     return { user: { id: parseInt(devId, 10), first_name: "Dev" }, chat: null };
   }
-  throw new HttpError(401, "Открой это в Telegram (Web App)");
+  throw new HttpError(401, "Открой это в Telegram или войди кодом группы в браузере");
 }
 
 export function assertChatMatches(auth: AuthedUser, chatId: number) {

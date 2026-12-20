@@ -1,15 +1,27 @@
 import { NextResponse } from "next/server";
-import { assertChatMatches, authenticate, HttpError } from "@/lib/auth";
+import {
+  assertChatMatches,
+  authenticate,
+  createSessionToken,
+  hashAccessCode,
+  HttpError,
+  verifyAccessCode,
+} from "@/lib/auth";
 import {
   addExpense,
   addSettlement,
   balances as getBalances,
   BankFullError,
   ensureBank,
+  getAccessCodeHash,
+  getBank,
   getMember,
   getRates,
   joinMember,
+  listMembers,
+  memberLabel,
   removeMember,
+  setAccessCodeHash,
   setCurrency,
   setLink,
 } from "@/lib/db";
@@ -46,12 +58,72 @@ export async function POST(req: Request) {
   try {
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") throw new HttpError(400, "Некорректный JSON");
-    const auth = authenticate(req);
     const chatId = parseInt(String(body.chat_id ?? ""), 10);
     if (!Number.isFinite(chatId)) throw new HttpError(400, "Не указан chat_id");
+    const action = String(body.action || "");
+
+    // ---- standalone browser login (no Telegram auth; the access code is
+    // the credential, then we issue a signed session cookie) -------------
+    if (action === "access_info" || action === "web_login" || action === "logout") {
+      const secure =
+        req.headers.get("x-forwarded-proto") === "https" || new URL(req.url).protocol === "https:";
+      const cookieBase = `jewish_session=`;
+      const cookieAttrs = `HttpOnly; Path=/; SameSite=Lax${secure ? "; Secure" : ""}`;
+      if (action === "logout") {
+        const res = NextResponse.json({ ok: true });
+        res.headers.set("Set-Cookie", `${cookieBase}; ${cookieAttrs}; Max-Age=0`);
+        return res;
+      }
+      const stored = await getAccessCodeHash(chatId);
+      if (!stored) {
+        throw new HttpError(
+          400,
+          "Код доступа для этого банка не задан. Его ставит любой участник в Telegram WebView: Балансы → Код доступа"
+        );
+      }
+      if (!verifyAccessCode(String(body.code || ""), stored)) {
+        throw new HttpError(400, "Неверный код доступа");
+      }
+      if (action === "access_info") {
+        const bank = await getBank(chatId);
+        const members = await listMembers(chatId);
+        return NextResponse.json({
+          ok: true,
+          bank_title: bank?.title || "Общий банк",
+          members: members.map((m) => ({ id: m.user_id, name: memberLabel(m) })),
+        });
+      }
+      // web_login
+      let userId: number;
+      if (body.join) {
+        const name = String(body.name || "").trim().slice(0, 60);
+        if (!name) throw new HttpError(400, "Укажи своё имя");
+        userId = -(100000000 + Math.floor(Math.random() * 899999999));
+        let tries = 0;
+        while ((await getMember(chatId, userId)) && tries++ < 5) {
+          userId = -(100000000 + Math.floor(Math.random() * 899999999));
+        }
+        try {
+          await joinMember(chatId, userId, null, name);
+        } catch (e) {
+          if (e instanceof BankFullError) throw new HttpError(400, e.message);
+          throw e;
+        }
+      } else {
+        userId = parseInt(String(body.user_id ?? ""), 10);
+        if (!Number.isFinite(userId) || !(await getMember(chatId, userId))) {
+          throw new HttpError(400, "Выбери себя в списке участников");
+        }
+      }
+      const token = createSessionToken(userId, chatId);
+      const res = NextResponse.json({ ok: true, user_id: userId });
+      res.headers.set("Set-Cookie", `${cookieBase}${token}; ${cookieAttrs}; Max-Age=${30 * 86400}`);
+      return res;
+    }
+
+    const auth = authenticate(req);
     assertChatMatches(auth, chatId);
     const userId = auth.user.id;
-    const action = String(body.action || "");
 
     if (action === "join") {
       const name = `${auth.user.first_name || ""} ${auth.user.last_name || ""}`.trim();
@@ -66,6 +138,15 @@ export async function POST(req: Request) {
     }
 
     await memberOr403(chatId, userId);
+
+    if (action === "set_code") {
+      const code = String(body.code || "").trim();
+      if (!/^\d{4,8}$/.test(code)) {
+        throw new HttpError(400, "Код доступа — от 4 до 8 цифр");
+      }
+      await setAccessCodeHash(chatId, hashAccessCode(code));
+      return NextResponse.json({ ok: true });
+    }
 
     if (action === "expense") {
       const title = String(body.title || "").trim().slice(0, 120);

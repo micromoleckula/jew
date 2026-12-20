@@ -1,5 +1,14 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { neon } from "@neondatabase/serverless";
+
+// Load DATABASE_URL from .env.local when not already in the environment.
+const envLocalPath = new URL("../.env.local", import.meta.url);
+if (!process.env.DATABASE_URL && existsSync(envLocalPath)) {
+  for (const line of readFileSync(envLocalPath, "utf8").split("\n")) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^"|"$/g, "");
+  }
+}
 
 const url = process.env.DATABASE_URL;
 if (!url) {
