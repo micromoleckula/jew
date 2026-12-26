@@ -13,7 +13,15 @@ import re
 import time
 import urllib.request
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+from constants import (
+    DEFAULT_CURRENCY,
+    HTTP_TIMEOUT_SECONDS,
+    RATES_FUTURE_TOLERANCE_SECONDS,
+    RATES_MAX_AGE_SECONDS,
+    SECONDS_PER_DAY,
+)
 
 log = logging.getLogger("jewish.money")
 
@@ -27,7 +35,7 @@ CURRENCIES = {
 ALIASES = {
     "USD": ["USD", "$", "\u0434\u043e\u043b\u043b", "\u0434\u043e\u043b\u043b\u0430\u0440"],
     "EUR": ["EUR", "\u20ac", "\u0435\u0432\u0440\u043e"],
-    "GEL": ["GEL", "\u20be", "\u043b\u0430\u0440\u0438", "\u043b\u0430\u0440\u0438"],
+    "GEL": ["GEL", "\u20be", "\u043b\u0430\u0440\u0438"],
     "UAH": ["UAH", "\u20b4", "\u0433\u0440\u043d", "\u0433\u0440\u0438\u0432\u043d\u044c\u043d"],
 }
 
@@ -35,15 +43,21 @@ _NUM_RE = re.compile(
     r"\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?"
 )
 
-_CURRENCY_PATTERNS = []
-for _code, _aliases in ALIASES.items():
-    _parts = []
-    for _a in _aliases:
-        if _a[0].isalpha() and len(_a) > 1:
-            _parts.append(r"\b" + re.escape(_a) + r"\b\.?")
-        else:
-            _parts.append(re.escape(_a))
-    _CURRENCY_PATTERNS.append((_code, re.compile("|".join(_parts), re.IGNORECASE)))
+
+def _build_currency_patterns():
+    patterns = []
+    for code, aliases in ALIASES.items():
+        parts = []
+        for alias in aliases:
+            if alias[0].isalpha() and len(alias) > 1:
+                parts.append(r"\b" + re.escape(alias) + r"\b\.?")
+            else:
+                parts.append(re.escape(alias))
+        patterns.append((code, re.compile("|".join(parts), re.IGNORECASE)))
+    return patterns
+
+
+_CURRENCY_PATTERNS = _build_currency_patterns()
 
 
 # Last-resort display rates if every provider is unreachable and no cached
@@ -51,14 +65,14 @@ for _code, _aliases in ALIASES.items():
 FALLBACK_RATES = {"USD": 1.0, "EUR": 0.937, "GEL": 2.586, "UAH": 45.38}
 
 # Reject quotes older than this from providers that expose an update time.
-MAX_RATE_AGE = 3 * 86400
+MAX_RATE_AGE = RATES_MAX_AGE_SECONDS
 
 
 class RatesUnavailable(Exception):
     pass
 
 
-def _http_json(url: str, timeout: float = 5.0):
+def _http_json(url: str, timeout: float = HTTP_TIMEOUT_SECONDS):
     req = urllib.request.Request(
         url,
         headers={
@@ -90,7 +104,7 @@ def _parse_ts(value):
         pass
     try:
         dt = datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        return int(dt.timestamp()) + 12 * 3600
+        return int(dt.timestamp()) + SECONDS_PER_DAY // 2
     except ValueError:
         return None
 
@@ -101,7 +115,7 @@ def _check_fresh(ts, source: str):
     age = time.time() - int(ts)
     if age > MAX_RATE_AGE:
         raise RatesUnavailable(f"{source}: stale quote ({int(age // 3600)}h old)")
-    if age < -2 * 86400:
+    if age < -RATES_FUTURE_TOLERANCE_SECONDS:
         raise RatesUnavailable(f"{source}: quote timestamp in the future")
 
 
@@ -211,15 +225,26 @@ def from_base_cents(cents: int, code: str, rates: dict) -> int:
 
 
 def parse_to_minor(s: str) -> int:
-    s = s.replace("\u00a0", "").replace(" ", "")
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
+    """Parse human money string into minor units or raise ValueError."""
+    if s is None:
+        raise ValueError("Пустая сумма")
+    normalized = str(s).replace("\u00a0", "").replace(" ", "")
+    if not normalized:
+        raise ValueError("Пустая сумма")
+    if "," in normalized and "." in normalized:
+        if normalized.rfind(",") > normalized.rfind("."):
+            normalized = normalized.replace(".", "").replace(",", ".")
         else:
-            s = s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".")
-    return _round_int(Decimal(s) * Decimal(100))
+            normalized = normalized.replace(",", "")
+    elif "," in normalized:
+        normalized = normalized.replace(",", ".")
+    try:
+        value = Decimal(normalized)
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError("Не понял сумму")
+    if not value.is_finite():
+        raise ValueError("Не понял сумму")
+    return _round_int(value * Decimal(100))
 
 
 def _find_amount(text: str):
@@ -258,7 +283,7 @@ def _strip_spans(text: str, spans) -> str:
     return "".join(out)
 
 
-def parse_expense_text(text: str, default_currency: str = "USD"):
+def parse_expense_text(text: str, default_currency: str = DEFAULT_CURRENCY):
     """'Продукты 120 GEL', 'Такси — 45$', 'Ужин 300 грн' ->
     (title, amount_minor, currency_code)."""
     text = (text or "").strip()
@@ -266,10 +291,11 @@ def parse_expense_text(text: str, default_currency: str = "USD"):
     if amount is None:
         raise ValueError("Не нашёл сумму. Пример: `Продукты 120 GEL`")
     cur = _find_currency(text, amount.span())
-    code = cur[0] if cur else (default_currency if default_currency in CURRENCIES else "USD")
+    code = cur[0] if cur else (
+        default_currency if default_currency in CURRENCIES else DEFAULT_CURRENCY)
     try:
         minor = parse_to_minor(amount.group())
-    except Exception:
+    except (InvalidOperation, ValueError):
         raise ValueError("Не понял сумму. Пример: `Продукты 120 GEL`")
     if minor <= 0:
         raise ValueError("Сумма должна быть больше нуля")
@@ -283,14 +309,15 @@ def parse_expense_text(text: str, default_currency: str = "USD"):
     return title, minor, code
 
 
-def parse_simple_amount(text: str, default_currency: str = "USD"):
+def parse_simple_amount(text: str, default_currency: str = DEFAULT_CURRENCY):
     """'45', '45$', '300 грн' -> (amount_minor, currency_code)."""
     text = (text or "").strip()
     amount = _find_amount(text)
     if amount is None:
         raise ValueError("Не нашёл сумму. Пример: `45` или `45 $`")
     cur = _find_currency(text, amount.span())
-    code = cur[0] if cur else (default_currency if default_currency in CURRENCIES else "USD")
+    code = cur[0] if cur else (
+        default_currency if default_currency in CURRENCIES else DEFAULT_CURRENCY)
     minor = parse_to_minor(amount.group())
     if minor <= 0:
         raise ValueError("Сумма должна быть больше нуля")

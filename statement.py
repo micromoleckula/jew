@@ -15,6 +15,15 @@ import time
 from datetime import datetime
 
 import extras
+from constants import (
+    DEFAULT_BANK_TITLE,
+    DEFAULT_CURRENCY,
+    DEFAULT_DEBT_TITLE,
+    KIND_DEBT,
+    KIND_EXPENSE,
+    KIND_SETTLEMENT,
+    STATEMENT_PREVIEW_DEFAULT_LENGTH,
+)
 from money import CURRENCIES, format_money, format_signed, from_base_cents
 
 MONTHS_RU = [
@@ -78,9 +87,9 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
     names = {int(m["user_id"]): _label(m) for m in members}
 
     viewer = st.get_member(chat_id, viewer_id) or {}
-    code = str(currency or viewer.get("currency") or "USD").upper()
+    code = str(currency or viewer.get("currency") or DEFAULT_CURRENCY).upper()
     if code not in CURRENCIES:
-        code = "USD"
+        code = DEFAULT_CURRENCY
 
     balances = st.balances(chat_id)
     entries = st.entries_for_period(chat_id, ym)
@@ -125,7 +134,7 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
         eid = int(r["id"])
         kind = r.get("kind")
         when = int(r.get("created_at") or 0)
-        if kind == "expense":
+        if kind == KIND_EXPENSE:
             amount = int(r.get("amount_base") or 0)
             expense_count += 1
             total_spent += amount
@@ -156,14 +165,14 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
                 "payer_id": payer,
                 "payer_name": names.get(payer, str(payer)),
                 "amount_minor": int(r.get("amount_minor") or 0),
-                "currency": r.get("currency") or "USD",
+                "currency": r.get("currency") or DEFAULT_CURRENCY,
                 "amount_original_display": format_money(
-                    int(r.get("amount_minor") or 0), r.get("currency") or "USD"),
+                    int(r.get("amount_minor") or 0), r.get("currency") or DEFAULT_CURRENCY),
                 "amount_base": amount,
                 "amount_display": _money(amount, code, rates),
                 "shares": exp_shares,
             })
-        elif kind == "debt":
+        elif kind == KIND_DEBT:
             amount = int(r.get("amount_base") or 0)
             debt_count += 1
             total_debts += amount
@@ -174,20 +183,20 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
             debts.append({
                 "id": eid,
                 "created_at": when,
-                "title": r.get("title") or "Долг",
+                "title": r.get("title") or DEFAULT_DEBT_TITLE,
                 "note": r.get("note") or "",
                 "creditor_id": creditor,
                 "creditor_name": names.get(creditor, str(creditor)),
                 "debtor_id": debtor,
                 "debtor_name": names.get(debtor, str(debtor)),
                 "amount_minor": int(r.get("amount_minor") or 0),
-                "currency": r.get("currency") or "USD",
+                "currency": r.get("currency") or DEFAULT_CURRENCY,
                 "amount_original_display": format_money(
-                    int(r.get("amount_minor") or 0), r.get("currency") or "USD"),
+                    int(r.get("amount_minor") or 0), r.get("currency") or DEFAULT_CURRENCY),
                 "amount_base": amount,
                 "amount_display": _money(amount, code, rates),
             })
-        elif kind == "settlement":
+        elif kind == KIND_SETTLEMENT:
             amount = int(r.get("amount_base") or 0)
             settlement_count += 1
             total_settled += amount
@@ -274,7 +283,7 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
     return {
         "ok": True,
         "chat_id": int(chat_id),
-        "bank_title": bank.get("title") or "Общий банк",
+        "bank_title": bank.get("title") or DEFAULT_BANK_TITLE,
         "viewer_id": int(viewer_id),
         "generated_at": int(time.time()),
         "period": {
@@ -305,17 +314,6 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
     }
 
 
-def _plural(n, one, few, many):
-    a, b = abs(n) % 100, abs(n) % 10
-    if 10 < a < 20:
-        return many
-    if 1 < b < 5:
-        return few
-    if b == 1:
-        return one
-    return many
-
-
 def _when(ts: int) -> str:
     return datetime.fromtimestamp(int(ts or 0)).strftime("%d.%m.%Y %H:%M")
 
@@ -334,10 +332,10 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
         escaped = e(value)
         return f"<b>{escaped}</b>" if html_mode else escaped
 
-    title = data.get("bank_title") or "Общий банк"
+    title = data.get("bank_title") or DEFAULT_BANK_TITLE
     period = data.get("period") or {}
     summary = data.get("summary") or {}
-    cur = data.get("currency") or "USD"
+    cur = data.get("currency") or DEFAULT_CURRENCY
     lines = [
         "📄 " + b(f"ВЫПИСКА · {title}"),
         f"Период: {e(period.get('label') or 'всё время')} · Валюта: {e(cur)}",
@@ -422,14 +420,15 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
         exp_shares = x.get("shares") or []
         if exp_shares:
             share_txt = ", ".join(
-                f"{s['debtor_name']} — {s['amount_display']}" for s in exp_shares)
+                f"{e(s['debtor_name'])} — {e(s['amount_display'])}"
+                for s in exp_shares)
             lines.append(f"   доли: {share_txt}")
             owed = [s for s in exp_shares
                     if s["debtor_id"] != x.get("payer_id") and s["amount_base"] > 0]
             if owed:
                 owed_txt = ", ".join(
-                    f"{s['debtor_name']} → {x['payer_name']} {s['amount_display']}"
-                    for s in owed)
+                    f"{e(s['debtor_name'])} → {e(x['payer_name'])} "
+                    f"{e(s['amount_display'])}" for s in owed)
                 lines.append(f"   по трате: {owed_txt}")
         if x.get("note"):
             lines.append(f"   📝 {e(x['note'])}")
@@ -439,7 +438,7 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
         lines += ["", b("━━ ДОЛГИ ЗА ПЕРИОД ━━")]
         for x in debts:
             title_txt = (f"«{e(x['title'])}»: " if x.get("title")
-                         and x["title"] != "Долг" else "")
+                         and x["title"] != DEFAULT_DEBT_TITLE else "")
             orig = x.get("amount_original_display") or ""
             amount = b(x.get("amount_display") or "")
             if x.get("currency") and x["currency"] != cur and orig:
@@ -467,7 +466,8 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
                 line = f"{head} перед {e(allocs[0]['creditor_name'])} — {amount}"
             elif allocs:
                 parts = ", ".join(
-                    f"{a['creditor_name']} — {a['amount_display']}" for a in allocs)
+                    f"{e(a['creditor_name'])} — {e(a['amount_display'])}"
+                    for a in allocs)
                 line = f"{head} — {amount}, распределено: {parts}"
             else:
                 line = f"{head} — {amount}"
@@ -483,7 +483,7 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
     return "\n".join(lines)
 
 
-def truncate_for_preview(text: str, limit: int = 3200) -> str:
+def truncate_for_preview(text: str, limit: int = STATEMENT_PREVIEW_DEFAULT_LENGTH) -> str:
     """Cut HTML/text text at a line boundary so tags stay balanced."""
     if len(text) <= limit:
         return text
@@ -499,7 +499,7 @@ def truncate_for_preview(text: str, limit: int = 3200) -> str:
 
 def statement_to_csv(data: dict) -> bytes:
     """UTF-8 BOM CSV (semicolon-delimited, Excel-friendly)."""
-    cur = data.get("currency") or "USD"
+    cur = data.get("currency") or DEFAULT_CURRENCY
     out = io.StringIO()
     w = csv.writer(out, delimiter=";", lineterminator="\r\n")
     w.writerow([
@@ -513,33 +513,40 @@ def statement_to_csv(data: dict) -> bytes:
 
     operations = []
     for x in data.get("expenses") or []:
-        operations.append((int(x["created_at"]), int(x["id"]), "expense", x))
+        operations.append((int(x["created_at"]), int(x["id"]), KIND_EXPENSE, x))
     for x in data.get("debts") or []:
-        operations.append((int(x["created_at"]), int(x["id"]), "debt", x))
+        operations.append((int(x["created_at"]), int(x["id"]), KIND_DEBT, x))
     for x in data.get("settlements") or []:
-        operations.append((int(x["created_at"]), int(x["id"]), "settlement", x))
+        operations.append((int(x["created_at"]), int(x["id"]), KIND_SETTLEMENT, x))
     operations.sort(key=lambda x: (x[0], x[1]))
 
     for ts, _id, kind, x in operations:
         when = _when(ts)
-        if kind == "expense":
+        if kind == KIND_EXPENSE:
             shares = "; ".join(
                 f"{s['debtor_name']}: {s['amount_display']}"
                 for s in x.get("shares") or [])
             title = f"{x.get('category_label', '')}: {x.get('title', '')}"
             w.writerow([
-                when, "Трата", title, x.get("payer_name", ""), "",
-                x.get("payer_name", ""), num(x.get("amount_minor"), x.get("currency")),
-                x.get("currency", ""), num(x.get("amount_base"), "USD"),
-                x.get("amount_display", ""), shares, x.get("note", ""),
-            ])
-        elif kind == "debt":
-            w.writerow([
-                when, "Долг", x.get("title", "Долг"), x.get("creditor_name", ""),
-                x.get("debtor_name", ""), x.get("creditor_name", ""),
+                when, extras.KIND_LABELS_RU[KIND_EXPENSE],
+                extras.csv_cell(title), extras.csv_cell(x.get("payer_name", "")), "",
+                extras.csv_cell(x.get("payer_name", "")),
                 num(x.get("amount_minor"), x.get("currency")),
-                x.get("currency", ""), num(x.get("amount_base"), "USD"),
-                x.get("amount_display", ""), "", x.get("note", ""),
+                x.get("currency", ""), num(x.get("amount_base"), DEFAULT_CURRENCY),
+                x.get("amount_display", ""), extras.csv_cell(shares),
+                extras.csv_cell(x.get("note", "")),
+            ])
+        elif kind == KIND_DEBT:
+            w.writerow([
+                when, extras.KIND_LABELS_RU[KIND_DEBT],
+                extras.csv_cell(x.get("title", DEFAULT_DEBT_TITLE)),
+                extras.csv_cell(x.get("creditor_name", "")),
+                extras.csv_cell(x.get("debtor_name", "")),
+                extras.csv_cell(x.get("creditor_name", "")),
+                num(x.get("amount_minor"), x.get("currency")),
+                x.get("currency", ""), num(x.get("amount_base"), DEFAULT_CURRENCY),
+                x.get("amount_display", ""), "",
+                extras.csv_cell(x.get("note", "")),
             ])
         else:
             allocs = "; ".join(
@@ -549,10 +556,13 @@ def statement_to_csv(data: dict) -> bytes:
                 a["creditor_name"] for a in x.get("allocations") or [])
             note = "подарок за должника" if x.get("gift") else ""
             w.writerow([
-                when, "Закрытие долга", "Закрытие долга",
-                x.get("payer_name", ""), x.get("debtor_name", ""), credits,
-                num(x.get("amount_base"), "USD"), "USD",
-                num(x.get("amount_base"), "USD"), x.get("amount_display", ""),
-                allocs, note,
+                when, extras.KIND_LABELS_RU[KIND_SETTLEMENT],
+                extras.KIND_LABELS_RU[KIND_SETTLEMENT],
+                extras.csv_cell(x.get("payer_name", "")),
+                extras.csv_cell(x.get("debtor_name", "")),
+                extras.csv_cell(credits),
+                num(x.get("amount_base"), DEFAULT_CURRENCY), DEFAULT_CURRENCY,
+                num(x.get("amount_base"), DEFAULT_CURRENCY), x.get("amount_display", ""),
+                extras.csv_cell(allocs), note,
             ])
     return ("\ufeff" + out.getvalue()).encode("utf-8")

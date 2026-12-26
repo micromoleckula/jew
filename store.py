@@ -16,9 +16,37 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
-SQLITE_SCHEMA = """
+from constants import (
+    DEFAULT_CATEGORY,
+    DEFAULT_CURRENCY,
+    DEFAULT_DEBT_TITLE,
+    DEFAULT_MAX_MEMBERS,
+    DEFAULT_SETTLEMENT_TITLE,
+    DEFAULT_REMINDER_STYLE,
+    HISTORY_PAGE_SIZE,
+    KIND_DEBT,
+    KIND_EXPENSE,
+    KIND_SETTLEMENT,
+    META_REMINDER_STYLE_PREFIX,
+    RATES_CACHE_TTL_SECONDS,
+    REMINDER_STYLES,
+    SCOPE_PERSONAL,
+    SCOPE_SHARED,
+    SPLIT_EXACT,
+    SPLIT_EQUAL,
+    SPLIT_WEIGHTS,
+    STORED_SCOPES,
+    TEMPLATES_LIMIT,
+    TRASH_PURGE_AFTER_SECONDS,
+    TRASH_RESTORE_WINDOW_SECONDS,
+    TRASH_VISIBLE_SECONDS,
+)
+from time_utils import current_ym
+
+SQLITE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS banks (
     chat_id INTEGER PRIMARY KEY,
     title TEXT,
@@ -30,7 +58,7 @@ CREATE TABLE IF NOT EXISTS members (
     user_id INTEGER,
     username TEXT,
     display_name TEXT,
-    currency TEXT DEFAULT 'USD',
+    currency TEXT DEFAULT '{DEFAULT_CURRENCY}',
     link_payer INTEGER,
     joined_at INTEGER,
     PRIMARY KEY (chat_id, user_id)
@@ -111,6 +139,26 @@ CREATE TABLE IF NOT EXISTS app_meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_expenses_chat_deleted
+    ON expenses(chat_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_expenses_chat_id
+    ON expenses(chat_id, id);
+CREATE INDEX IF NOT EXISTS idx_shares_expense
+    ON shares(expense_id);
+CREATE INDEX IF NOT EXISTS idx_shares_chat
+    ON shares(chat_id);
+CREATE INDEX IF NOT EXISTS idx_settlement_allocations_expense
+    ON settlement_allocations(expense_id);
+CREATE INDEX IF NOT EXISTS idx_settlement_allocations_chat
+    ON settlement_allocations(chat_id);
+CREATE INDEX IF NOT EXISTS idx_receipts_chat
+    ON receipts(chat_id);
+CREATE INDEX IF NOT EXISTS idx_expense_templates_chat_user
+    ON expense_templates(chat_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_recurring_expenses_chat
+    ON recurring_expenses(chat_id);
+CREATE INDEX IF NOT EXISTS idx_members_user
+    ON members(user_id);
 """
 
 PG_SCHEMA = [
@@ -122,13 +170,13 @@ PG_SCHEMA = [
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
-    """
+    f"""
     CREATE TABLE IF NOT EXISTS members (
         chat_id BIGINT NOT NULL,
         user_id BIGINT NOT NULL,
         username TEXT,
         display_name TEXT,
-        currency TEXT NOT NULL DEFAULT 'USD',
+        currency TEXT NOT NULL DEFAULT '{DEFAULT_CURRENCY}',
         link_payer BIGINT,
         joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         PRIMARY KEY (chat_id, user_id)
@@ -228,6 +276,46 @@ PG_SCHEMA = [
         value TEXT
     )
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_expenses_chat_deleted
+        ON expenses(chat_id, deleted_at)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_expenses_chat_id
+        ON expenses(chat_id, id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_shares_expense
+        ON shares(expense_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_shares_chat
+        ON shares(chat_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_settlement_allocations_expense
+        ON settlement_allocations(expense_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_settlement_allocations_chat
+        ON settlement_allocations(chat_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_receipts_chat
+        ON receipts(chat_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_expense_templates_chat_user
+        ON expense_templates(chat_id, user_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_recurring_expenses_chat
+        ON recurring_expenses(chat_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_members_user
+        ON members(user_id)
+    """,
 ]
 
 
@@ -258,10 +346,16 @@ class Store:
     """Precedence: explicit database_url > explicit path > DATABASE_URL env
     > local jewish.db file."""
 
-    def __init__(self, path: str | None = None, max_members: int = 5,
+    def __init__(self, path: str | None = None,
+                 max_members: int = DEFAULT_MAX_MEMBERS,
                  database_url: str | None = None):
         self.max_members = max_members
         self._lock = threading.RLock()
+        # Tracks statements already executed in the current _transaction() so
+        # a connection drop mid-transaction is never silently retried and
+        # committed as a partial transaction.
+        self._tx_active = False
+        self._tx_statements = 0
         url = database_url or (None if path else os.environ.get("DATABASE_URL"))
         self._is_pg = bool(url)
         self._database_url = url
@@ -315,6 +409,19 @@ class Store:
             self._database_url, row_factory=dict_row, connect_timeout=15, keepalives=1
         )
 
+    def _note_tx_statement(self):
+        if self._tx_active:
+            self._tx_statements += 1
+
+    def _pg_tx_lost(self):
+        # The connection died after statements were already executed in the
+        # current transaction: the server discarded them, so retrying only the
+        # latest statement would risk committing a partial transaction.
+        self._pg_reconnect()
+        raise RuntimeError(
+            "Postgres connection lost mid-transaction; transaction was rolled back"
+        )
+
     def _exec(self, sql, params=()):
         if self._is_pg:
             sql = sql.replace("?", "%s")
@@ -322,13 +429,25 @@ class Store:
 
             if self._conn.closed:
                 self._pg_reconnect()
+                if self._tx_active and self._tx_statements:
+                    raise RuntimeError(
+                        "Postgres connection lost mid-transaction; "
+                        "transaction was rolled back"
+                    )
             try:
-                return self._conn.execute(sql, params)
+                cur = self._conn.execute(sql, params)
             except psycopg.OperationalError:
-                # Neon pooler may drop idle serverless connections; retry once.
+                # Neon pooler may drop idle serverless connections; retry once
+                # only when no earlier statement of a transaction can be lost.
+                if self._tx_active and self._tx_statements:
+                    self._pg_tx_lost()
                 self._pg_reconnect()
-                return self._conn.execute(sql, params)
-        return self._conn.execute(sql, params)
+                cur = self._conn.execute(sql, params)
+            self._note_tx_statement()
+            return cur
+        cur = self._conn.execute(sql, params)
+        self._note_tx_statement()
+        return cur
 
     def _execmany(self, sql, seq):
         if self._is_pg:
@@ -337,22 +456,66 @@ class Store:
 
             if self._conn.closed:
                 self._pg_reconnect()
+                if self._tx_active and self._tx_statements:
+                    raise RuntimeError(
+                        "Postgres connection lost mid-transaction; "
+                        "transaction was rolled back"
+                    )
             try:
-                return self._conn.cursor().executemany(sql, seq)
+                cur = self._conn.cursor()
+                cur.executemany(sql, seq)
             except psycopg.OperationalError:
+                if self._tx_active and self._tx_statements:
+                    self._pg_tx_lost()
                 self._pg_reconnect()
-                return self._conn.cursor().executemany(sql, seq)
-        return self._conn.executemany(sql, seq)
+                cur = self._conn.cursor()
+                cur.executemany(sql, seq)
+            self._note_tx_statement()
+            return cur
+        cur = self._conn.executemany(sql, seq)
+        self._note_tx_statement()
+        return cur
 
     def _commit(self):
         if self._is_pg and self._conn.closed:
+            # Do not report success: the pending transaction was dropped with
+            # the old connection. Reconnect for subsequent calls and surface
+            # the failure to the caller.
             self._pg_reconnect()
-            return
+            raise RuntimeError(
+                "Postgres connection was closed before commit; "
+                "pending transaction was lost"
+            )
         self._conn.commit()
+
+    def _rollback(self):
+        """Best-effort rollback that never masks the original exception."""
+        try:
+            if self._is_pg and self._conn.closed:
+                return
+            self._conn.rollback()
+        except Exception:
+            pass
+
+    @contextmanager
+    def _transaction(self):
+        """Serialize a write block under the lock and commit/rollback atomically."""
+        with self._lock:
+            self._tx_active = True
+            self._tx_statements = 0
+            try:
+                yield
+                self._commit()
+            except BaseException:
+                self._rollback()
+                raise
+            finally:
+                self._tx_active = False
+                self._tx_statements = 0
 
     # ---- banks / panel -------------------------------------------------
     def ensure_bank(self, chat_id: int, title: str | None):
-        with self._lock:
+        with self._transaction():
             if self._is_pg:
                 self._exec(
                     "INSERT INTO banks(chat_id, title) VALUES (?, ?) "
@@ -368,7 +531,6 @@ class Store:
                 self._exec(
                     "UPDATE banks SET title=? WHERE chat_id=?", (title, chat_id)
                 )
-            self._commit()
 
     def get_bank(self, chat_id: int):
         with self._lock:
@@ -378,12 +540,11 @@ class Store:
             return dict(row) if row else None
 
     def set_panel_message_id(self, chat_id: int, message_id: int):
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "UPDATE banks SET panel_message_id=? WHERE chat_id=?",
                 (message_id, chat_id),
             )
-            self._commit()
 
     # ---- members -------------------------------------------------------
     def list_members(self, chat_id: int):
@@ -414,7 +575,7 @@ class Store:
             return [{"chat_id": int(r["chat_id"]), "title": r["title"]} for r in rows]
 
     def join(self, chat_id: int, user_id: int, username, display_name):
-        with self._lock:
+        with self._transaction():
             existing = self.get_member(chat_id, user_id)
             if existing:
                 self._exec(
@@ -422,7 +583,6 @@ class Store:
                     "WHERE chat_id=? AND user_id=?",
                     (username, display_name, chat_id, user_id),
                 )
-                self._commit()
                 return self.get_member(chat_id, user_id), False
             count = len(self.list_members(chat_id))
             if count >= self.max_members:
@@ -432,20 +592,20 @@ class Store:
             if self._is_pg:
                 self._exec(
                     "INSERT INTO members(chat_id, user_id, username, display_name, currency) "
-                    "VALUES (?, ?, ?, ?, 'USD')",
-                    (chat_id, user_id, username, display_name),
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (chat_id, user_id, username, display_name, DEFAULT_CURRENCY),
                 )
             else:
                 self._exec(
                     "INSERT INTO members(chat_id, user_id, username, display_name, "
-                    "currency, joined_at) VALUES (?, ?, ?, ?, 'USD', ?)",
-                    (chat_id, user_id, username, display_name, int(time.time())),
+                    "currency, joined_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (chat_id, user_id, username, display_name, DEFAULT_CURRENCY,
+                     int(time.time())),
                 )
-            self._commit()
             return self.get_member(chat_id, user_id), True
 
     def remove_member(self, chat_id: int, user_id: int):
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "DELETE FROM members WHERE chat_id=? AND user_id=?",
                 (chat_id, user_id),
@@ -454,26 +614,23 @@ class Store:
                 "UPDATE members SET link_payer=NULL WHERE chat_id=? AND link_payer=?",
                 (chat_id, user_id),
             )
-            self._commit()
 
     def set_currency(self, chat_id: int, user_id: int, code: str):
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "UPDATE members SET currency=? WHERE chat_id=? AND user_id=?",
                 (code, chat_id, user_id),
             )
-            self._commit()
 
     def set_link(self, chat_id: int, member_id: int, payer_id):
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "UPDATE members SET link_payer=? WHERE chat_id=? AND user_id=?",
                 (payer_id, chat_id, member_id),
             )
-            self._commit()
 
     # ---- rates cache ---------------------------------------------------
-    def get_rates(self, max_age: int = 30 * 60):
+    def get_rates(self, max_age: int = RATES_CACHE_TTL_SECONDS):
         with self._lock:
             row = self._exec(
                 "SELECT rates_json, fetched_at FROM rates_cache WHERE id=1"
@@ -500,7 +657,7 @@ class Store:
             return _epoch(row["fetched_at"]) if row else None
 
     def set_rates(self, rates: dict):
-        with self._lock:
+        with self._transaction():
             if self._is_pg:
                 self._exec(
                     "INSERT INTO rates_cache(id, rates_json, fetched_at) VALUES (1, ?, now()) "
@@ -515,11 +672,10 @@ class Store:
                     "fetched_at=excluded.fetched_at",
                     (json.dumps(rates), int(time.time())),
                 )
-            self._commit()
 
     # ---- bot drafts (serverless-safe FSM) ------------------------------
     def set_draft(self, chat_id: int, user_id: int, kind: str, payload: dict):
-        with self._lock:
+        with self._transaction():
             if self._is_pg:
                 self._exec(
                     "INSERT INTO bot_drafts(chat_id, user_id, kind, payload) VALUES (?, ?, ?, ?) "
@@ -532,7 +688,6 @@ class Store:
                     "ON CONFLICT(chat_id, user_id, kind) DO UPDATE SET payload=excluded.payload, created_at=excluded.created_at",
                     (chat_id, user_id, kind, json.dumps(payload), int(time.time())),
                 )
-            self._commit()
 
     def get_draft(self, chat_id: int, user_id: int, kind: str):
         with self._lock:
@@ -546,12 +701,11 @@ class Store:
             return payload if isinstance(payload, dict) else json.loads(payload)
 
     def delete_draft(self, chat_id: int, user_id: int, kind: str):
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "DELETE FROM bot_drafts WHERE chat_id=? AND user_id=? AND kind=?",
                 (chat_id, user_id, kind),
             )
-            self._commit()
 
     # ---- expenses / balances -------------------------------------------
     @staticmethod
@@ -580,7 +734,7 @@ class Store:
 
     def add_expense(self, chat_id, payer, added_by, title, amount_minor,
                     currency, amount_base, category=None, note=None,
-                    participants=None, split_mode="equal", split_values=None) -> int:
+                    participants=None, split_mode=SPLIT_EQUAL, split_values=None) -> int:
         """Record an expense. Default: split equally among all current members
         (a member with a link-payer redirects his share to that payer).
         Optional `participants` limits the split to chosen members, and
@@ -591,7 +745,7 @@ class Store:
             raise ValueError("no members")
         member_ids = {m["user_id"] for m in members}
         links = {m["user_id"]: m.get("link_payer") for m in members}
-        if split_mode in ("weights", "exact") and split_values:
+        if split_mode in (SPLIT_WEIGHTS, SPLIT_EXACT) and split_values:
             weights = {}
             for raw_id, raw_val in split_values.items():
                 try:
@@ -627,30 +781,30 @@ class Store:
             link = links.get(uid)
             effective = link if link and link != uid and link in member_ids else uid
             shares[effective] = shares.get(effective, 0) + cents
-        with self._lock:
+        with self._transaction():
             note_val = (note or "").strip() or None
             if self._is_pg:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
                     "amount_minor, currency, amount_base, category, note) "
-                    "VALUES (?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                    (chat_id, title, payer, added_by, amount_minor, currency,
-                     amount_base, category or "other", note_val),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, KIND_EXPENSE, title, payer, added_by, amount_minor,
+                     currency, amount_base, category or DEFAULT_CATEGORY, note_val),
                 )
             else:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
                     "amount_minor, currency, amount_base, category, note, created_at) "
-                    "VALUES (?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                    (chat_id, title, payer, added_by, amount_minor, currency,
-                     amount_base, category or "other", note_val, int(time.time())),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, KIND_EXPENSE, title, payer, added_by, amount_minor,
+                     currency, amount_base, category or DEFAULT_CATEGORY, note_val,
+                     int(time.time())),
                 )
             expense_id = int(cur.fetchone()["id"])
             self._execmany(
                 "INSERT INTO shares(expense_id, chat_id, debtor, cents) VALUES (?, ?, ?, ?)",
                 [(expense_id, chat_id, d, c) for d, c in shares.items() if c],
             )
-            self._commit()
             return expense_id
 
     def _rescale_shares(self, chat_id: int, entry_id: int, new_total: int):
@@ -676,30 +830,31 @@ class Store:
         if not entry:
             raise ValueError("Запись не найдена")
         kind = entry["kind"]
-        if kind == "settlement":
+        if kind == KIND_SETTLEMENT:
             raise ValueError("Закрытие долга нельзя изменить — удали и создай заново")
         allowed = {
-            "expense": {"title", "category", "note", "payer", "amount_minor", "currency", "amount_base"},
-            "debt": {"title", "category", "note", "payer", "debtor", "amount_minor", "currency", "amount_base"},
+            KIND_EXPENSE: {"title", "category", "note", "payer",
+                           "amount_minor", "currency", "amount_base"},
+            KIND_DEBT: {"title", "category", "note", "payer", "debtor",
+                        "amount_minor", "currency", "amount_base"},
         }[kind]
         fields = {k: v for k, v in updates.items() if k in allowed and v is not None}
         if not fields:
             return entry
-        if kind == "debt":
+        if kind == KIND_DEBT:
             payer = int(fields.get("payer", entry["payer"]))
             debtor = int(fields.get("debtor", entry["debtor"]))
             if payer == debtor:
                 raise ValueError("Должник и получатель должны быть разными людьми")
-        with self._lock:
+        with self._transaction():
             sets = ", ".join(f"{k}=?" for k in fields)
             params = list(fields.values()) + [chat_id, int(entry_id)]
             self._exec(
                 f"UPDATE expenses SET {sets} WHERE chat_id=? AND id=? AND deleted_at IS NULL",
                 tuple(params),
             )
-            if kind == "expense" and "amount_base" in fields:
+            if kind == KIND_EXPENSE and "amount_base" in fields:
                 self._rescale_shares(chat_id, int(entry_id), int(fields["amount_base"]))
-            self._commit()
         return self.get_entry(chat_id, entry_id)
 
     @staticmethod
@@ -744,9 +899,9 @@ class Store:
         With `creditor` the repayment goes to that one member only (capped
         by what they are owed); without it the amount is spread across all
         creditors proportionally (legacy behaviour)."""
-        if scope not in (None, "shared", "personal"):
+        if scope not in STORED_SCOPES:
             raise ValueError("Неизвестный тип долга")
-        if scope == "personal":
+        if scope == SCOPE_PERSONAL:
             if creditor is None:
                 raise ValueError("Выбери, кому отдаём личный долг")
             debtor = int(debtor)
@@ -762,9 +917,9 @@ class Store:
             if amount_base <= 0:
                 raise ValueError("Сумма должна быть больше нуля")
             allocations = [(creditor, amount_base)]
-            stored_scope = "personal"
+            stored_scope = SCOPE_PERSONAL
         else:
-            balances = (self.shared_balances(chat_id) if scope == "shared"
+            balances = (self.shared_balances(chat_id) if scope == SCOPE_SHARED
                         else self.balances(chat_id))
             debt = -balances.get(debtor, 0)
             if debt <= 0:
@@ -787,23 +942,25 @@ class Store:
                 if amount_base <= 0:
                     raise ValueError("Сумма должна быть больше нуля")
                 allocations = self.compute_allocations(balances, amount_base)
-            stored_scope = "shared" if scope == "shared" else None
-        with self._lock:
+            stored_scope = SCOPE_SHARED if scope == SCOPE_SHARED else None
+        with self._transaction():
             if self._is_pg:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, debtor, "
                     "amount_minor, currency, amount_base, scope) "
-                    "VALUES (?, 'settlement', ?, ?, ?, ?, 'USD', ?, ?) RETURNING id",
-                    (chat_id, "Закрытие долга", payer, debtor, amount_base,
-                     amount_base, stored_scope),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, KIND_SETTLEMENT, DEFAULT_SETTLEMENT_TITLE, payer,
+                     debtor, amount_base, DEFAULT_CURRENCY, amount_base,
+                     stored_scope),
                 )
             else:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, debtor, "
                     "amount_minor, currency, amount_base, scope, created_at) "
-                    "VALUES (?, 'settlement', ?, ?, ?, ?, 'USD', ?, ?, ?) RETURNING id",
-                    (chat_id, "Закрытие долга", payer, debtor, amount_base,
-                     amount_base, stored_scope, int(time.time())),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, KIND_SETTLEMENT, DEFAULT_SETTLEMENT_TITLE, payer,
+                     debtor, amount_base, DEFAULT_CURRENCY, amount_base,
+                     stored_scope, int(time.time())),
                 )
             expense_id = int(cur.fetchone()["id"])
             self._execmany(
@@ -811,7 +968,6 @@ class Store:
                 "VALUES (?, ?, ?, ?)",
                 [(expense_id, chat_id, c, v) for c, v in allocations],
             )
-            self._commit()
             return expense_id
 
     def add_debt(self, chat_id, creditor, debtor, added_by, title,
@@ -819,27 +975,27 @@ class Store:
         """Hang a personal debt on one member: debtor owes creditor only."""
         if int(creditor) == int(debtor):
             raise ValueError("creditor and debtor must differ")
-        title = (title or "").strip() or "Долг"
+        title = (title or "").strip() or DEFAULT_DEBT_TITLE
         note_val = (note or "").strip() or None
-        with self._lock:
+        with self._transaction():
             if self._is_pg:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
                     "debtor, amount_minor, currency, amount_base, note) "
-                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                    (chat_id, title, creditor, added_by, debtor, amount_minor,
-                     currency, amount_base, note_val),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, KIND_DEBT, title, creditor, added_by, debtor,
+                     amount_minor, currency, amount_base, note_val),
                 )
             else:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, added_by, "
                     "debtor, amount_minor, currency, amount_base, note, created_at) "
-                    "VALUES (?, 'debt', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                    (chat_id, title, creditor, added_by, debtor, amount_minor,
-                     currency, amount_base, note_val, int(time.time())),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (chat_id, KIND_DEBT, title, creditor, added_by, debtor,
+                     amount_minor, currency, amount_base, note_val,
+                     int(time.time())),
                 )
             expense_id = int(cur.fetchone()["id"])
-            self._commit()
             return expense_id
 
     @staticmethod
@@ -855,7 +1011,7 @@ class Store:
         added_by = entry.get("added_by")
         if uid == added_by or uid == payer:
             return True
-        if kind == "settlement" and uid == debtor:
+        if kind == KIND_SETTLEMENT and uid == debtor:
             return True
         return False
 
@@ -882,7 +1038,7 @@ class Store:
         """Soft-delete a history entry (can be restored within 24h);
         balances recompute from active rows."""
         entry_id = int(entry_id)
-        with self._lock:
+        with self._transaction():
             row = self._exec(
                 "SELECT id FROM expenses WHERE chat_id=? AND id=? AND deleted_at IS NULL",
                 (chat_id, entry_id),
@@ -894,25 +1050,24 @@ class Store:
                 "WHERE chat_id=? AND id=? AND deleted_at IS NULL",
                 (int(time.time()), deleted_by, chat_id, entry_id),
             )
-            self._commit()
             return True
 
-    def restore_entry(self, chat_id: int, entry_id: int, within: int = 86400) -> bool:
+    def restore_entry(self, chat_id: int, entry_id: int,
+                      within: int = TRASH_RESTORE_WINDOW_SECONDS) -> bool:
         entry = self.get_entry(chat_id, entry_id, include_deleted=True)
         if not entry or entry.get("deleted_at") is None:
             return False
         if int(time.time()) - int(entry["deleted_at"]) > within:
             return False
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "UPDATE expenses SET deleted_at=NULL, deleted_by=NULL "
                 "WHERE chat_id=? AND id=?",
                 (chat_id, int(entry_id)),
             )
-            self._commit()
             return True
 
-    def list_deleted(self, chat_id: int, within: int = 86400):
+    def list_deleted(self, chat_id: int, within: int = TRASH_VISIBLE_SECONDS):
         since = int(time.time()) - int(within)
         with self._lock:
             rows = self._exec(
@@ -928,9 +1083,10 @@ class Store:
                 out.append(d)
             return out
 
-    def purge_old_deleted(self, chat_id: int, older_than: int = 7 * 86400):
+    def purge_old_deleted(self, chat_id: int,
+                          older_than: int = TRASH_PURGE_AFTER_SECONDS):
         cutoff = int(time.time()) - int(older_than)
-        with self._lock:
+        with self._transaction():
             rows = self._exec(
                 "SELECT id FROM expenses WHERE chat_id=? AND deleted_at IS NOT NULL "
                 "AND deleted_at < ?",
@@ -942,8 +1098,6 @@ class Store:
                 self._exec("DELETE FROM shares WHERE chat_id=? AND expense_id=?", (chat_id, eid))
                 self._exec("DELETE FROM settlement_allocations WHERE chat_id=? AND expense_id=?", (chat_id, eid))
                 self._exec("DELETE FROM expenses WHERE chat_id=? AND id=?", (chat_id, eid))
-            if ids:
-                self._commit()
             return len(ids)
 
     def _ledger_maps(self, chat_id: int):
@@ -978,14 +1132,14 @@ class Store:
             kind = row["kind"]
             eid = int(row["id"])
             amount = int(row["amount_base"] or 0)
-            if kind == "expense":
+            if kind == KIND_EXPENSE:
                 add_shared(row["payer"], amount)
                 for debtor, cents in shares.get(eid, []):
                     add_shared(debtor, -int(cents))
-            elif kind == "debt":
+            elif kind == KIND_DEBT:
                 key = (int(row["debtor"]), int(row["payer"]))
                 personal_eff[key] = personal_eff.get(key, 0) + amount
-            elif kind == "settlement":
+            elif kind == KIND_SETTLEMENT:
                 debtor = int(row["debtor"])
                 scope = row["scope"]
                 alloc_list = allocs.get(eid, [])
@@ -994,9 +1148,9 @@ class Store:
                     creditor = int(creditor)
                     cents = int(cents)
                     allocated_total += cents
-                    if scope == "personal":
+                    if scope == SCOPE_PERSONAL:
                         personal_part = cents
-                    elif scope == "shared":
+                    elif scope == SCOPE_SHARED:
                         personal_part = 0
                     else:
                         # Legacy untagged settlement: first cover an open
@@ -1140,14 +1294,14 @@ class Store:
             if personal > 0:
                 self.add_settlement(
                     chat_id, payer, debtor, personal,
-                    creditor=t["to_id"], scope="personal")
-                created.append((t["to_id"], personal, "personal"))
+                    creditor=t["to_id"], scope=SCOPE_PERSONAL)
+                created.append((t["to_id"], personal, SCOPE_PERSONAL))
                 settled += personal
             if shared > 0:
                 self.add_settlement(
                     chat_id, payer, debtor, shared,
-                    creditor=t["to_id"], scope="shared")
-                created.append((t["to_id"], shared, "shared"))
+                    creditor=t["to_id"], scope=SCOPE_SHARED)
+                created.append((t["to_id"], shared, SCOPE_SHARED))
                 settled += shared
         return {"amount_base": settled, "parts": created}
 
@@ -1215,12 +1369,12 @@ class Store:
         with self._lock:
             row = self._exec(
                 "SELECT COALESCE(SUM(amount_base), 0) AS t FROM expenses "
-                "WHERE chat_id=? AND kind='expense' AND deleted_at IS NULL",
-                (chat_id,),
+                "WHERE chat_id=? AND kind=? AND deleted_at IS NULL",
+                (chat_id, KIND_EXPENSE),
             ).fetchone()
             return int(row["t"])
 
-    def history(self, chat_id: int, limit: int = 8, offset: int = 0):
+    def history(self, chat_id: int, limit: int = HISTORY_PAGE_SIZE, offset: int = 0):
         with self._lock:
             rows = self._exec(
                 "SELECT * FROM expenses WHERE chat_id=? AND deleted_at IS NULL "
@@ -1326,6 +1480,7 @@ class Store:
         for r in rows:
             ts = _epoch(r["created_at"])
             if ts:
+                # Month grouping kept in local time for now (see AUDIT M6).
                 months.add(datetime.fromtimestamp(ts).strftime("%Y-%m"))
         return sorted(months, reverse=True)
 
@@ -1350,9 +1505,8 @@ class Store:
 
     def stats(self, chat_id: int, ym: str | None = None) -> dict:
         """Monthly summary: spent base, by category and by payer."""
-        now = datetime.now()
-        ym = ym or f"{now.year:04d}-{now.month:02d}"
-        where, params = self._filter_clause(chat_id, "expense", None, ym)
+        ym = ym or current_ym()
+        where, params = self._filter_clause(chat_id, KIND_EXPENSE, None, ym)
         with self._lock:
             rows = self._exec(
                 f"SELECT category, payer, amount_base FROM expenses WHERE {where}",
@@ -1364,7 +1518,7 @@ class Store:
         for r in rows:
             amt = int(r["amount_base"] or 0)
             total += amt
-            cat = r["category"] or "other"
+            cat = r["category"] or DEFAULT_CATEGORY
             by_cat[cat] = by_cat.get(cat, 0) + amt
             pid = int(r["payer"])
             by_payer[pid] = by_payer.get(pid, 0) + amt
@@ -1389,9 +1543,9 @@ class Store:
             cond = "created_at >= ?"
         with self._lock:
             rows = self._exec(
-                "SELECT * FROM expenses WHERE chat_id=? AND kind='expense' "
+                "SELECT * FROM expenses WHERE chat_id=? AND kind=? "
                 f"AND deleted_at IS NULL AND {cond} ORDER BY id DESC",
-                (chat_id, int(since_ts)),
+                (chat_id, KIND_EXPENSE, int(since_ts)),
             ).fetchall()
             out = []
             for r in rows:
@@ -1402,14 +1556,13 @@ class Store:
 
     # ---- receipts / templates / recurring / meta ------------------------
     def set_receipt(self, chat_id: int, entry_id: int, data: str):
-        with self._lock:
+        with self._transaction():
             self._exec("DELETE FROM receipts WHERE chat_id=? AND entry_id=?",
                        (chat_id, int(entry_id)))
             self._exec(
                 "INSERT INTO receipts(entry_id, chat_id, data, created_at) VALUES (?, ?, ?, ?)",
                 (int(entry_id), chat_id, data, int(time.time())),
             )
-            self._commit()
 
     def get_receipt(self, chat_id: int, entry_id: int):
         with self._lock:
@@ -1420,12 +1573,11 @@ class Store:
             return row["data"] if row else None
 
     def delete_receipt(self, chat_id: int, entry_id: int):
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "DELETE FROM receipts WHERE chat_id=? AND entry_id=?",
                 (chat_id, int(entry_id)),
             )
-            self._commit()
 
     def receipt_ids(self, chat_id: int) -> set:
         with self._lock:
@@ -1438,14 +1590,14 @@ class Store:
         with self._lock:
             rows = self._exec(
                 "SELECT * FROM expense_templates WHERE chat_id=? AND user_id=? "
-                "ORDER BY id DESC LIMIT 20",
-                (chat_id, int(user_id)),
+                "ORDER BY id DESC LIMIT ?",
+                (chat_id, int(user_id), TEMPLATES_LIMIT),
             ).fetchall()
             return [dict(r) for r in rows]
 
     def add_template(self, chat_id: int, user_id: int, title: str,
                      amount_minor: int, currency: str, category: str) -> int:
-        with self._lock:
+        with self._transaction():
             existing = self._exec(
                 "SELECT id FROM expense_templates WHERE chat_id=? AND user_id=? "
                 "AND title=? AND amount_minor=? AND currency=?",
@@ -1468,11 +1620,10 @@ class Store:
                      category, int(time.time())),
                 )
             tid = int(cur.fetchone()["id"])
-            self._commit()
             return tid
 
     def delete_template(self, chat_id: int, user_id: int, template_id: int) -> bool:
-        with self._lock:
+        with self._transaction():
             row = self._exec(
                 "SELECT id FROM expense_templates WHERE chat_id=? AND user_id=? AND id=?",
                 (chat_id, int(user_id), int(template_id)),
@@ -1480,7 +1631,6 @@ class Store:
             if not row:
                 return False
             self._exec("DELETE FROM expense_templates WHERE id=?", (int(template_id),))
-            self._commit()
             return True
 
     def list_recurring(self, chat_id: int):
@@ -1494,7 +1644,7 @@ class Store:
     def add_recurring(self, chat_id: int, title: str, amount_minor: int,
                       currency: str, category: str, payer: int,
                       day_of_month: int, created_by: int) -> int:
-        with self._lock:
+        with self._transaction():
             if self._is_pg:
                 cur = self._exec(
                     "INSERT INTO recurring_expenses(chat_id, title, amount_minor, currency, "
@@ -1512,11 +1662,10 @@ class Store:
                      int(day_of_month), int(created_by), int(time.time())),
                 )
             rid = int(cur.fetchone()["id"])
-            self._commit()
             return rid
 
     def delete_recurring(self, chat_id: int, recurring_id: int) -> bool:
-        with self._lock:
+        with self._transaction():
             row = self._exec(
                 "SELECT id FROM recurring_expenses WHERE chat_id=? AND id=?",
                 (chat_id, int(recurring_id)),
@@ -1525,7 +1674,6 @@ class Store:
                 return False
             self._exec("DELETE FROM recurring_expenses WHERE chat_id=? AND id=?",
                        (chat_id, int(recurring_id)))
-            self._commit()
             return True
 
     def get_recurring(self, recurring_id: int):
@@ -1536,12 +1684,11 @@ class Store:
             return dict(row) if row else None
 
     def set_recurring_last_run(self, recurring_id: int, ym: str):
-        with self._lock:
+        with self._transaction():
             self._exec(
                 "UPDATE recurring_expenses SET last_run_ym=? WHERE id=?",
                 (ym, int(recurring_id)),
             )
-            self._commit()
 
     def all_banks(self):
         with self._lock:
@@ -1556,7 +1703,7 @@ class Store:
             return row["value"] if row else None
 
     def set_meta(self, key: str, value: str):
-        with self._lock:
+        with self._transaction():
             if self._is_pg:
                 self._exec(
                     "INSERT INTO app_meta(key, value) VALUES (?, ?) "
@@ -1569,16 +1716,15 @@ class Store:
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (key, str(value)),
                 )
-            self._commit()
 
     def get_reminder_style(self, chat_id: int) -> str:
-        value = self.get_meta(f"reminder_style:{int(chat_id)}")
-        return value if value in ("default", "rofl", "soprano") else "default"
+        value = self.get_meta(f"{META_REMINDER_STYLE_PREFIX}{int(chat_id)}")
+        return value if value in REMINDER_STYLES else DEFAULT_REMINDER_STYLE
 
     def set_reminder_style(self, chat_id: int, style: str):
         self.set_meta(
-            f"reminder_style:{int(chat_id)}",
-            style if style in ("default", "rofl", "soprano") else "default",
+            f"{META_REMINDER_STYLE_PREFIX}{int(chat_id)}",
+            style if style in REMINDER_STYLES else DEFAULT_REMINDER_STYLE,
         )
 
 

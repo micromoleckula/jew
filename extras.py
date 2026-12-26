@@ -1,9 +1,10 @@
 """Shared content helpers: categories, CSV export, reminder lines.
 
-Reminders come in two styles:
+Reminders come in three styles:
 - "default" — short, friendly, a bit of dry humour;
 - "rofl" (рофлан-едишн) — loud profanity, absurd collector vibes and
-  shameless nagging, opt-in per bank.
+  shameless nagging, opt-in per bank;
+- "soprano" (сопрано-едишн) — mafia-family parody in New Jersey style.
 
 Lines are picked deterministically from small lists so the same day /
 recipient doesn't get a different line on every retry.
@@ -12,10 +13,42 @@ recipient doesn't get a different line on every retry.
 from __future__ import annotations
 
 import csv
+import html
 import io
 import re
 import zlib
 from datetime import datetime
+
+from constants import (
+    DEFAULT_CATEGORY,
+    DEFAULT_CURRENCY,
+    DEFAULT_REMINDER_STYLE,
+    KIND_DEBT,
+    KIND_EXPENSE,
+    KIND_SETTLEMENT,
+    REMINDER_STYLES,
+)
+
+# Spreadsheet apps evaluate cells starting with these characters as formulas.
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+KIND_LABELS_RU = {
+    KIND_EXPENSE: "Трата",
+    KIND_SETTLEMENT: "Закрытие долга",
+    KIND_DEBT: "Долг",
+}
+
+
+def csv_cell(value):
+    """Neutralise CSV formula injection while keeping strings readable."""
+    if isinstance(value, str) and value.startswith(CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def escape_for_telegram(text) -> str:
+    """Escape user text for Telegram HTML parse_mode."""
+    return html.escape(str(text or ""), quote=False)
+
 
 CATEGORIES = {
     "food": {"label": "Еда", "emoji": "🍽"},
@@ -28,38 +61,66 @@ CATEGORIES = {
     "other": {"label": "Другое", "emoji": "📦"},
 }
 
-REMINDER_STYLES = ("default", "rofl", "soprano")
+REMINDER_STYLE_ALIASES = {
+    "default": ("default",),
+    "rofl": (
+        "rofl", "рофл", "рофлан", "рофлан-едишн", "рофлан едишн",
+        "рофлан-эдишн", "рофлан эдишн", "roflan", "rofl-edition",
+    ),
+    "soprano": (
+        "soprano", "сопрано", "сопрано-едишн", "сопрано едишн",
+        "сопрано-эдишн", "сопрано эдишн", "sopranos", "soprano-edition",
+    ),
+}
+ALL_REMINDER_STYLE_VALUES = {
+    alias
+    for aliases in REMINDER_STYLE_ALIASES.values()
+    for alias in aliases
+}
 STYLE_LABELS = {
     "default": "Обычные",
     "rofl": "Рофлан-едишн",
     "soprano": "Сопрано-едишн",
 }
+STYLE_EMOJI = {
+    "default": "🙂",
+    "rofl": "🤬",
+    "soprano": "🕴",
+}
+
+
+def style_label(style) -> str:
+    """Emoji + human label for a reminder style (default-safe)."""
+    style = normalize_reminder_style(style)
+    return f"{STYLE_EMOJI[style]} {STYLE_LABELS[style]}"
 
 
 def category_meta(code) -> dict:
-    return CATEGORIES.get(code) or CATEGORIES["other"]
+    return CATEGORIES.get(code) or CATEGORIES[DEFAULT_CATEGORY]
 
 
 def normalize_category(code) -> str:
     code = str(code or "").strip().lower()
-    return code if code in CATEGORIES else "other"
+    return code if code in CATEGORIES else DEFAULT_CATEGORY
 
 
 def guess_category(title: str) -> str:
     s = str(title or "").lower()
+    # Negative lookbehind keeps stems anchored at a word start: "рядом"
+    # must not trigger "дом" (home), "барабан" must not trigger "бар" (fun).
     checks = [
-        ("groceries", r"(продукт|еда|маркет|супер|магаз|grocery|food)"),
-        ("transport", r"(такси|taxi|uber|bolt|поезд|метро|транспорт|бензин|заправ|билет)"),
-        ("food", r"(кафе|рестор|ужин|обед|завтрак|кофе|пицц|бар|dinner|lunch|breakfast)"),
-        ("home", r"(жиль|аренд|квартир|дом|отель|rent|airbnb)"),
-        ("fun", r"(развлеч|кино|игр|концерт|театр|спорт|зал|фитнес|музей)"),
-        ("health", r"(аптек|лекар|врач|клиник|здоров|больниц)"),
-        ("bills", r"(счет|счёт|коммун|интернет|связь|электр|вода|газ|подписк)"),
+        ("groceries", r"(?<![а-яёa-z])(продукт|еда|маркет|супер|магаз|grocery|food)"),
+        ("transport", r"(?<![а-яёa-z])(такси|taxi|uber|bolt|поезд|метро|транспорт|бензин|заправ|билет)"),
+        ("food", r"(?<![а-яёa-z])(кафе|рестор|ужин|обед|завтрак|кофе|пицц|бар(?![а-яёa-z])|dinner|lunch|breakfast)"),
+        ("home", r"(?<![а-яёa-z])(жиль|аренд|квартир|дом|отель|rent|airbnb)"),
+        ("fun", r"(?<![а-яёa-z])(развлеч|кино|игр|концерт|театр|спорт|зал|фитнес|музей)"),
+        ("health", r"(?<![а-яёa-z])(аптек|лекар|врач|клиник|здоров|больниц)"),
+        ("bills", r"(?<![а-яёa-z])(счет|счёт|коммун|интернет|связь|электр|вода|газ|подписк)"),
     ]
     for code, pat in checks:
         if re.search(pat, s):
             return code
-    return "other"
+    return DEFAULT_CATEGORY
 
 
 def _pick(lines, seed) -> str:
@@ -67,15 +128,17 @@ def _pick(lines, seed) -> str:
     return lines[idx]
 
 
+def is_valid_reminder_style(value) -> bool:
+    return str(value or "").strip().lower() in ALL_REMINDER_STYLE_VALUES
+
+
 def normalize_reminder_style(value) -> str:
     v = str(value or "").strip().lower()
-    if v in ("rofl", "рофл", "рофлан", "рофлан-едишн", "рофлан едишн",
-             "рофлан-эдишн", "рофлан эдишн", "roflan", "rofl-edition"):
+    if v in REMINDER_STYLE_ALIASES["rofl"]:
         return "rofl"
-    if v in ("soprano", "сопрано", "сопрано-едишн", "сопрано едишн",
-             "сопрано-эдишн", "сопрано эдишн", "sopranos", "soprano-edition"):
+    if v in REMINDER_STYLE_ALIASES["soprano"]:
         return "soprano"
-    return "default"
+    return DEFAULT_REMINDER_STYLE
 
 
 # --------------------------------------------------------------- default
@@ -214,7 +277,8 @@ RECURRING_SOPRANO_LINES = [
 ]
 
 
-def _pick_style(default_pool, rofl_pool, soprano_pool, seed, style) -> str:
+def _pick_style(default_pool, rofl_pool, soprano_pool, seed,
+                style=DEFAULT_REMINDER_STYLE) -> str:
     style = normalize_reminder_style(style)
     if style == "rofl":
         pool = rofl_pool
@@ -225,36 +289,36 @@ def _pick_style(default_pool, rofl_pool, soprano_pool, seed, style) -> str:
     return _pick(pool, seed)
 
 
-def nudge_line(seed, style="default") -> str:
+def nudge_line(seed, style=DEFAULT_REMINDER_STYLE) -> str:
     return _pick_style(NUDGE_LINES, NUDGE_ROFL_LINES, NUDGE_SOPRANO_LINES, seed, style)
 
 
-def remind_all_line(seed, style="default") -> str:
+def remind_all_line(seed, style=DEFAULT_REMINDER_STYLE) -> str:
     return _pick_style(REMIND_ALL_LINES, REMIND_ALL_ROFL_LINES,
                        REMIND_ALL_SOPRANO_LINES, seed, style)
 
 
-def digest_head(seed, style="default") -> str:
+def digest_head(seed, style=DEFAULT_REMINDER_STYLE) -> str:
     return _pick_style(DIGEST_HEADS, DIGEST_HEADS_ROFL, DIGEST_HEADS_SOPRANO,
                        seed, style)
 
 
-def digest_zero_line(seed, style="default") -> str:
+def digest_zero_line(seed, style=DEFAULT_REMINDER_STYLE) -> str:
     return _pick_style(DIGEST_ZERO_LINES, DIGEST_CLEAR_ROFL_LINES,
                        DIGEST_CLEAR_SOPRANO_LINES, seed, style)
 
 
-def digest_clear_line(seed, style="default") -> str:
+def digest_clear_line(seed, style=DEFAULT_REMINDER_STYLE) -> str:
     return _pick_style(DIGEST_CLEAR_LINES, DIGEST_CLEAR_ROFL_LINES,
                        DIGEST_CLEAR_SOPRANO_LINES, seed, style)
 
 
-def recurring_line(seed, style="default") -> str:
+def recurring_line(seed, style=DEFAULT_REMINDER_STYLE) -> str:
     return _pick_style(RECURRING_LINES, RECURRING_ROFL_LINES,
                        RECURRING_SOPRANO_LINES, seed, style)
 
 
-def remind_header(style="default") -> str:
+def remind_header(style=DEFAULT_REMINDER_STYLE) -> str:
     style = normalize_reminder_style(style)
     if style == "rofl":
         return "💀 <b>Коллекторское отделение банка на связи</b>"
@@ -271,24 +335,24 @@ def history_to_csv(entries, member_names) -> bytes:
         "ID", "Дата", "Тип", "Название", "Категория", "Плательщик",
         "Должник", "Сумма", "Валюта", "Сумма USD", "Кто добавил",
     ])
-    kind_ru = {"expense": "Трата", "settlement": "Закрытие долга", "debt": "Долг"}
     for r in entries:
         when = datetime.fromtimestamp(r.get("created_at") or 0).strftime("%d.%m.%Y %H:%M")
         minor = r.get("amount_minor") or 0
-        code = r.get("currency") or "USD"
+        code = r.get("currency") or DEFAULT_CURRENCY
         amount = f"{minor / 100:.2f}".replace(".", ",")
         base = f"{(r.get('amount_base') or 0) / 100:.2f}".replace(".", ",")
+        kind = r.get("kind")
         w.writerow([
             r.get("id"),
             when,
-            kind_ru.get(r.get("kind"), r.get("kind")),
-            r.get("title") or "",
-            category_meta(r.get("category")).get("label") if r.get("kind") == "expense" else "",
-            member_names.get(r.get("payer"), r.get("payer") or ""),
-            member_names.get(r.get("debtor"), r.get("debtor") or "") if r.get("debtor") else "",
+            KIND_LABELS_RU.get(kind, kind),
+            csv_cell(r.get("title") or ""),
+            category_meta(r.get("category")).get("label") if kind == KIND_EXPENSE else "",
+            csv_cell(member_names.get(r.get("payer"), r.get("payer") or "")),
+            csv_cell(member_names.get(r.get("debtor"), r.get("debtor") or "")) if r.get("debtor") else "",
             amount,
             code,
             base,
-            member_names.get(r.get("added_by"), r.get("added_by") or ""),
+            csv_cell(member_names.get(r.get("added_by"), r.get("added_by") or "")),
         ])
     return ("\ufeff" + out.getvalue()).encode("utf-8")
