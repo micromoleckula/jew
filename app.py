@@ -575,16 +575,34 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         minor = _valid_amount_minor(body.get("amount"))
         rates = await _rates(st, required=True)
         amount_base = to_base_cents(minor, currency, rates)
+        before = st.balances(chat_id)
         entry_id = st.add_debt(
             chat_id, creditor_id, debtor_id, user_id, title, minor, currency,
             amount_base)
+        after = st.balances(chat_id)
+        debtor_before = int(before.get(debtor_id, 0))
+        debtor_after = int(after.get(debtor_id, 0))
         note = (f"📌 Долг: <b>{esc(names.get(debtor_id, debtor_id))}</b> → "
                 f"<b>{esc(names.get(creditor_id, creditor_id))}</b> — "
                 f"<b>{format_money(minor, currency)}</b>")
         if title != "Долг":
             note += f" · {esc(title)}"
+        if debtor_before != 0:
+            def _signed_in_debt_currency(base_cents):
+                val = from_base_cents(base_cents, currency, rates)
+                sign = "+" if val > 0 else ""
+                return sign + format_money(val, currency)
+            note += (f"\nБаланс {esc(names.get(debtor_id, debtor_id))}: "
+                     f"{_signed_in_debt_currency(debtor_before)} → "
+                     f"{_signed_in_debt_currency(debtor_after)}")
         await _notify(chat_id, note)
-        return {"ok": True, "entry_id": entry_id}
+        return {
+            "ok": True, "entry_id": entry_id,
+            "debtor_balance_before": debtor_before,
+            "debtor_balance_after": debtor_after,
+            "creditor_balance_before": int(before.get(creditor_id, 0)),
+            "creditor_balance_after": int(after.get(creditor_id, 0)),
+        }
 
     if action == "update":
         try:

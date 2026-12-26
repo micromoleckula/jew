@@ -2062,18 +2062,29 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "⚠️ Участники изменились — начни заново: /jewish → «📌 Повесить долг».")
             clear_state(st, chat.id, user.id)
             return
+        debtor_before = int(st.balances(chat.id).get(debtor_id, 0))
         st.add_debt(chat.id, creditor_id, debtor_id, user.id, "Долг",
                     minor, code, amount_base)
+        debtor_after = int(st.balances(chat.id).get(debtor_id, 0))
         clear_state(st, chat.id, user.id)
         names = name_map(st, chat.id)
         currency = viewer_currency(st, chat.id, user.id)
+        if debtor_before != 0:
+            balance_line = (
+                f"\nБаланс {esc(name_of(names, debtor_id))}: "
+                f"{fmt_signed_in(debtor_before, currency, rates)} → "
+                f"{fmt_signed_in(debtor_after, currency, rates)}"
+                " <i>(долг наложился на прежний баланс)</i>")
+        else:
+            balance_line = (
+                f"\nБаланс {esc(name_of(names, debtor_id))}: "
+                f"{fmt_signed_in(debtor_after, currency, rates)}")
         text = (
             "✅ <b>Долг повешен</b>\n\n"
             f"📌 <b>{esc(name_of(names, debtor_id))}</b> должен(на) "
             f"<b>{esc(name_of(names, creditor_id))}</b> — {format_money(minor, code)}"
             + (f" ≈ {fmt_in(amount_base, currency, rates)}" if code != currency else "")
-            + f"\nБаланс {esc(name_of(names, debtor_id))}: "
-            f"{fmt_signed_in(st.balances(chat.id).get(debtor_id, 0), currency, rates)}"
+            + balance_line
         )
         kb = InlineKeyboardMarkup(
             [[InlineKeyboardButton("↩️ Меню /jewish", callback_data="menu")]])

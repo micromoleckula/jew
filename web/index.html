@@ -1748,9 +1748,14 @@ function updateDebtHint() {
   const rate = (S.rates && S.rates[UI.debtCurrency]) || 1;
   const minor = Math.round(parseFloat(amount) * 100);
   const base = Math.round(minor / rate);
+  const existing = debtor.balance_base || 0;
+  const after = existing - base;
+  const priorNote = existing !== 0
+    ? ` Сейчас баланс <b>${esc(debtor.name)}</b>: ${fmtSigned(existing)} → после долга ${fmtSigned(after)}.`
+    : ` Баланс <b>${esc(debtor.name)}</b> станет ${fmtSigned(after)}.`;
   el.innerHTML = `<span>📌</span><span><b>${esc(debtor.name)}</b> должен(на) <b>${esc(creditor.name)}</b> ${fmtMinor(minor, UI.debtCurrency)}` +
     (UI.debtCurrency !== cur() ? ` (≈ ${fmtBase(base)})` : "") +
-    `. Остальных это не коснётся.</span>`;
+    `. Остальных это не коснётся.${priorNote}</span>`;
 }
 
 function render() {
@@ -2803,16 +2808,22 @@ $("debtSubmit").addEventListener("click", async () => {
   }
   if (!amount) { toast("Укажи сумму долга", false); $("debtAmount").focus(); return; }
   const btn = $("debtSubmit");
+  const debtorId = UI.debtDebtor;
+  const debtorLabel = memberName(debtorId);
   setBusy(btn, true);
   try {
-    await api("/api/debt", "POST", {
-      chat_id: +CHAT_ID, debtor_id: UI.debtDebtor, creditor_id: UI.debtCreditor,
+    const res = await api("/api/debt", "POST", {
+      chat_id: +CHAT_ID, debtor_id: debtorId, creditor_id: UI.debtCreditor,
       amount: String(amount), currency: UI.debtCurrency, title: $("debtTitle").value.trim(),
     });
     $("debtAmount").value = "";
     $("debtTitle").value = "";
-    toast(`Долг повешен на ${memberName(UI.debtDebtor)} 📌`);
     await load();
+    let msg = `Долг повешен на ${debtorLabel} 📌`;
+    if (res && res.debtor_balance_before) {
+      msg += ` · баланс ${fmtSigned(res.debtor_balance_before)} → ${fmtSigned(res.debtor_balance_after)}`;
+    }
+    toast(msg);
   } catch (e) {
     toast(e.message, false);
   } finally {
