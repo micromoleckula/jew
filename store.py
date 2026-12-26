@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS expenses (
     note TEXT,
     deleted_at INTEGER,
     deleted_by INTEGER,
+    scope TEXT,
     created_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS shares (
@@ -149,6 +150,7 @@ PG_SCHEMA = [
         note TEXT,
         deleted_at BIGINT,
         deleted_by BIGINT,
+        scope TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
@@ -278,6 +280,7 @@ class Store:
                     ("note", "TEXT"),
                     ("deleted_at", "BIGINT"),
                     ("deleted_by", "BIGINT"),
+                    ("scope", "TEXT"),
                 ):
                     self._conn.execute(
                         f"ALTER TABLE expenses ADD COLUMN IF NOT EXISTS {col} {decl}")
@@ -293,6 +296,7 @@ class Store:
                     ("note", "TEXT"),
                     ("deleted_at", "INTEGER"),
                     ("deleted_by", "INTEGER"),
+                    ("scope", "TEXT"),
                 ):
                     if col not in cols:
                         self._conn.execute(f"ALTER TABLE expenses ADD COLUMN {col} {decl}")
@@ -728,51 +732,78 @@ class Store:
         return [(uid, cents) for uid, cents, _ in allocs if cents > 0]
 
     def add_settlement(self, chat_id, payer, debtor, amount_base,
-                       creditor=None) -> int:
+                       creditor=None, scope=None) -> int:
         """Close `amount_base` of debtor's debt as a gift paid by `payer`:
         debtor balance += amount, creditors' balances -= allocations.
+
+        `scope="personal"` closes a personal debt (kind='debt') for one exact
+        pair without touching shared-expense balances. `scope="shared"` closes
+        shared-expense debt only. `scope=None` keeps legacy total-balance
+        behaviour (used by old data and backwards-compatible callers).
 
         With `creditor` the repayment goes to that one member only (capped
         by what they are owed); without it the amount is spread across all
         creditors proportionally (legacy behaviour)."""
-        balances = self.balances(chat_id)
-        debt = -balances.get(debtor, 0)
-        if debt <= 0:
-            raise ValueError("У этого участника нет долга")
-        if creditor is not None:
+        if scope not in (None, "shared", "personal"):
+            raise ValueError("Неизвестный тип долга")
+        if scope == "personal":
+            if creditor is None:
+                raise ValueError("Выбери, кому отдаём личный долг")
+            debtor = int(debtor)
             creditor = int(creditor)
-            if creditor == int(debtor):
+            if creditor == debtor:
                 raise ValueError("Должник не может платить долг самому себе")
             if not self.get_member(chat_id, creditor):
                 raise ValueError("Участник не найден в банке")
-            credit = balances.get(creditor, 0)
-            if credit <= 0:
+            owed = self.personal_debts_map(chat_id).get((debtor, creditor), 0)
+            if owed <= 0:
                 raise ValueError("Этому участнику ничего не должны")
-            amount_base = min(int(amount_base), debt, credit)
+            amount_base = min(int(amount_base), owed)
             if amount_base <= 0:
                 raise ValueError("Сумма должна быть больше нуля")
             allocations = [(creditor, amount_base)]
+            stored_scope = "personal"
         else:
-            amount_base = min(int(amount_base), debt)
-            if amount_base <= 0:
-                raise ValueError("Сумма должна быть больше нуля")
-            allocations = self.compute_allocations(balances, amount_base)
+            balances = (self.shared_balances(chat_id) if scope == "shared"
+                        else self.balances(chat_id))
+            debt = -balances.get(debtor, 0)
+            if debt <= 0:
+                raise ValueError("У этого участника нет долга")
+            if creditor is not None:
+                creditor = int(creditor)
+                if creditor == int(debtor):
+                    raise ValueError("Должник не может платить долг самому себе")
+                if not self.get_member(chat_id, creditor):
+                    raise ValueError("Участник не найден в банке")
+                credit = balances.get(creditor, 0)
+                if credit <= 0:
+                    raise ValueError("Этому участнику ничего не должны")
+                amount_base = min(int(amount_base), debt, credit)
+                if amount_base <= 0:
+                    raise ValueError("Сумма должна быть больше нуля")
+                allocations = [(creditor, amount_base)]
+            else:
+                amount_base = min(int(amount_base), debt)
+                if amount_base <= 0:
+                    raise ValueError("Сумма должна быть больше нуля")
+                allocations = self.compute_allocations(balances, amount_base)
+            stored_scope = "shared" if scope == "shared" else None
         with self._lock:
             if self._is_pg:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, debtor, "
-                    "amount_minor, currency, amount_base) "
-                    "VALUES (?, 'settlement', ?, ?, ?, ?, 'USD', ?) RETURNING id",
+                    "amount_minor, currency, amount_base, scope) "
+                    "VALUES (?, 'settlement', ?, ?, ?, ?, 'USD', ?, ?) RETURNING id",
                     (chat_id, "Закрытие долга", payer, debtor, amount_base,
-                     amount_base),
+                     amount_base, stored_scope),
                 )
             else:
                 cur = self._exec(
                     "INSERT INTO expenses(chat_id, kind, title, payer, debtor, "
-                    "amount_minor, currency, amount_base, created_at) "
-                    "VALUES (?, 'settlement', ?, ?, ?, ?, 'USD', ?, ?) RETURNING id",
+                    "amount_minor, currency, amount_base, scope, created_at) "
+                    "VALUES (?, 'settlement', ?, ?, ?, ?, 'USD', ?, ?, ?) RETURNING id",
                     (chat_id, "Закрытие долга", payer, debtor, amount_base,
-                     amount_base, int(time.time())),
+                     amount_base, stored_scope, int(time.time())),
                 )
             expense_id = int(cur.fetchone()["id"])
             self._execmany(
@@ -915,46 +946,120 @@ class Store:
                 self._commit()
             return len(ids)
 
-    def balances(self, chat_id: int) -> dict:
-        """user_id -> USD cents. Positive: others owe him. Negative: he owes."""
-        result: dict[int, int] = {m["user_id"]: 0 for m in self.list_members(chat_id)}
+    def _ledger_maps(self, chat_id: int):
+        """Split operations into shared-expense and personal-debt ledgers.
+
+        Shared expenses are netted across the group (simplify_debts).
+        Personal debts (kind='debt') stay attached to their exact
+        (debtor, creditor) pair, without cross-member netting.
+
+        Returns (shared_balances, personal_effects) where personal_effects maps
+        (debtor, creditor) -> signed cents (positive: debtor owes creditor).
+        """
+        shared = {int(m["user_id"]): 0 for m in self.list_members(chat_id)}
         with self._lock:
             rows = self._exec(
-                "SELECT kind, payer, debtor, amount_base, id FROM expenses "
-                "WHERE chat_id=? AND deleted_at IS NULL",
+                "SELECT id, kind, payer, debtor, amount_base, scope FROM expenses "
+                "WHERE chat_id=? AND deleted_at IS NULL "
+                "ORDER BY created_at, id",
                 (chat_id,),
             ).fetchall()
-            for row in rows:
-                if row["kind"] == "expense":
-                    payer = int(row["payer"])
-                    result[payer] = result.get(payer, 0) + int(row["amount_base"])
-                elif row["kind"] == "settlement":
-                    debtor = int(row["debtor"])
-                    result[debtor] = result.get(debtor, 0) + int(row["amount_base"])
-                    allocs = self._exec(
-                        "SELECT creditor, cents FROM settlement_allocations "
-                        "WHERE expense_id=?",
-                        (row["id"],),
-                    ).fetchall()
-                    for a in allocs:
-                        creditor = int(a["creditor"])
-                        result[creditor] = result.get(creditor, 0) - int(a["cents"])
-                elif row["kind"] == "debt":
-                    # Manual debt hung on one specific person: creditor is
-                    # owed (positive), debtor owes (negative).
-                    creditor = int(row["payer"])
-                    debtor = int(row["debtor"])
-                    result[creditor] = result.get(creditor, 0) + int(row["amount_base"])
-                    result[debtor] = result.get(debtor, 0) - int(row["amount_base"])
-            shares = self._exec(
-                "SELECT s.debtor AS debtor, SUM(s.cents) AS total FROM shares s "
-                "JOIN expenses e ON e.id = s.expense_id "
-                "WHERE s.chat_id=? AND e.deleted_at IS NULL GROUP BY s.debtor",
-                (chat_id,),
-            ).fetchall()
-            for s in shares:
-                debtor = int(s["debtor"])
-                result[debtor] = result.get(debtor, 0) - int(s["total"])
+            ids = [int(r["id"]) for r in rows]
+            shares = self.shares_map(chat_id, ids) if ids else {}
+            allocs = self.settlement_allocations_map(chat_id, ids) if ids else {}
+        personal_eff: dict[tuple[int, int], int] = {}
+
+        def add_shared(uid: int, cents: int):
+            if cents:
+                uid = int(uid)
+                shared[uid] = shared.get(uid, 0) + int(cents)
+
+        for row in rows:
+            kind = row["kind"]
+            eid = int(row["id"])
+            amount = int(row["amount_base"] or 0)
+            if kind == "expense":
+                add_shared(row["payer"], amount)
+                for debtor, cents in shares.get(eid, []):
+                    add_shared(debtor, -int(cents))
+            elif kind == "debt":
+                key = (int(row["debtor"]), int(row["payer"]))
+                personal_eff[key] = personal_eff.get(key, 0) + amount
+            elif kind == "settlement":
+                debtor = int(row["debtor"])
+                scope = row["scope"]
+                alloc_list = allocs.get(eid, [])
+                allocated_total = 0
+                for creditor, cents in alloc_list:
+                    creditor = int(creditor)
+                    cents = int(cents)
+                    allocated_total += cents
+                    if scope == "personal":
+                        personal_part = cents
+                    elif scope == "shared":
+                        personal_part = 0
+                    else:
+                        # Legacy untagged settlement: first cover an open
+                        # personal debt to the same creditor, if any.
+                        key = (debtor, creditor)
+                        outstanding = max(0, personal_eff.get(key, 0))
+                        personal_part = min(cents, outstanding)
+                    if personal_part:
+                        key = (debtor, creditor)
+                        personal_eff[key] = personal_eff.get(key, 0) - personal_part
+                    shared_part = cents - personal_part
+                    if shared_part:
+                        add_shared(debtor, shared_part)
+                        add_shared(creditor, -shared_part)
+                leftover = amount - allocated_total
+                if leftover:
+                    add_shared(debtor, leftover)
+        return shared, personal_eff
+
+    def shared_balances(self, chat_id: int) -> dict:
+        """user_id -> USD cents from shared expenses only."""
+        shared, _ = self._ledger_maps(chat_id)
+        return shared
+
+    def personal_debts_map(self, chat_id: int) -> dict[tuple[int, int], int]:
+        """{(debtor, creditor): cents} personal debts left, pairwise."""
+        _, effects = self._ledger_maps(chat_id)
+        unordered: dict[tuple[int, int], int] = {}
+        for (debtor, creditor), cents in effects.items():
+            if debtor == creditor or not cents:
+                continue
+            if debtor < creditor:
+                key = (debtor, creditor)
+                val = cents
+            else:
+                key = (creditor, debtor)
+                val = -cents
+            unordered[key] = unordered.get(key, 0) + val
+        out: dict[tuple[int, int], int] = {}
+        for (a, b), cents in unordered.items():
+            if cents > 0:
+                out[(a, b)] = cents
+            elif cents < 0:
+                out[(b, a)] = -cents
+        return out
+
+    def personal_debts(self, chat_id: int):
+        """[(debtor, creditor, cents), ...] exact personal debts."""
+        pairs = self.personal_debts_map(chat_id)
+        return sorted(
+            ((d, c, v) for (d, c), v in pairs.items()),
+            key=lambda x: (-x[2], x[0], x[1]),
+        )
+
+    def balances(self, chat_id: int) -> dict:
+        """user_id -> total USD cents (shared + personal). Positive: owed."""
+        shared, personal_eff = self._ledger_maps(chat_id)
+        result = dict(shared)
+        for (debtor, creditor), cents in personal_eff.items():
+            result[debtor] = result.get(debtor, 0) - cents
+            result[creditor] = result.get(creditor, 0) + cents
+        for m in self.list_members(chat_id):
+            result.setdefault(int(m["user_id"]), 0)
         return result
 
     def shares_map(self, chat_id: int, expense_ids=None) -> dict:

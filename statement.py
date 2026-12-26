@@ -84,6 +84,7 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
         code = "USD"
 
     balances = st.balances(chat_id)
+    shared_balances = st.shared_balances(chat_id)
     entries = st.entries_for_period(chat_id, ym)
     ids = [int(r["id"]) for r in entries]
     shares = st.shares_map(chat_id, ids)
@@ -224,6 +225,8 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
     out_members = []
     for uid, ps in stat.items():
         balance = int(balances.get(uid, 0))
+        shared_balance = int(shared_balances.get(uid, 0))
+        personal_balance = balance - shared_balance
         delta = (ps["paid_base"] - ps["share_base"] + ps["lent_base"]
                  - ps["borrowed_base"] + ps["settled_debt_base"]
                  - ps["settled_received_base"])
@@ -232,6 +235,10 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
             "balance_base": balance,
             "balance_display": _signed(balance, code, rates),
             "balance_note": _balance_note(balance),
+            "shared_balance_base": shared_balance,
+            "shared_balance_display": _signed(shared_balance, code, rates),
+            "personal_balance_base": personal_balance,
+            "personal_balance_display": _signed(personal_balance, code, rates),
             "period_delta_base": delta,
             "period_delta_display": _signed(delta, code, rates),
             "period_delta_note": (
@@ -250,8 +257,19 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
     out_members.sort(key=lambda x: (not x["is_member"], -x["balance_base"], x["id"]))
 
     transfers = []
-    for debtor, creditor, cents in simplify_debts(balances):
+    for debtor, creditor, cents in simplify_debts(shared_balances):
         transfers.append({
+            "from_id": int(debtor),
+            "from_name": names.get(debtor, str(debtor)),
+            "to_id": int(creditor),
+            "to_name": names.get(creditor, str(creditor)),
+            "amount_base": int(cents),
+            "amount_display": _money(cents, code, rates),
+        })
+
+    personal_debts = []
+    for debtor, creditor, cents in st.personal_debts(chat_id):
+        personal_debts.append({
             "from_id": int(debtor),
             "from_name": names.get(debtor, str(debtor)),
             "to_id": int(creditor),
@@ -299,6 +317,7 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
         },
         "members": out_members,
         "transfers": transfers,
+        "personal_debts": personal_debts,
         "categories": categories,
         "expenses": expenses,
         "debts": debts,
@@ -390,25 +409,41 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
                 f"погасил(а) за другого (подарок) {m['gift_paid_display']}")
         if details:
             lines.append("   " + "; ".join(details) + ".")
-        lines.append(
+        current_line = (
             f"   итог за период: {b(m['period_delta_display'])} "
             f"({m['period_delta_note']}); текущий баланс: "
             f"{b(m['balance_display'])} ({m['balance_note']})")
+        if m.get("shared_balance_base") and m.get("personal_balance_base"):
+            current_line += (
+                f" — по общим тратам: {b(m['shared_balance_display'])}, "
+                f"личные долги: {b(m['personal_balance_display'])}")
+        lines.append(current_line)
 
     lines += ["", b("━━ КТО КОМУ ПЛАТИТ (сейчас) ━━")]
     transfers = data.get("transfers") or []
-    if not transfers:
+    personal_debts = data.get("personal_debts") or []
+    if not transfers and not personal_debts:
         lines.append("Долгов нет — все в расчёте 🎉")
     else:
-        if html_mode:
-            lines.append("<i>Минимальное число переводов, чтобы все вышли в ноль: "
-                         "«А → Б» значит А переводит Б.</i>")
-        else:
-            lines.append("Минимальное число переводов, чтобы все вышли в ноль: "
-                         "«А → Б» значит А переводит Б.")
-        for t in transfers:
-            lines.append(
-                f"• {e(t['from_name'])} → {e(t['to_name'])}: {b(t['amount_display'])}")
+        if transfers:
+            hint = ("По общим тратам — минимальные переводы, чтобы все вышли "
+                    "в ноль: «А → Б» значит А переводит Б.")
+            lines.append(f"<i>{hint}</i>" if html_mode else hint)
+            for t in transfers:
+                lines.append(
+                    f"• {e(t['from_name'])} → {e(t['to_name'])}: {b(t['amount_display'])}")
+        if personal_debts:
+            if transfers:
+                lines.append("")
+            if html_mode:
+                lines.append("<i>Личные долги — адресно, без взаимозачёта "
+                             "с общими тратами:</i>")
+            else:
+                lines.append("Личные долги — адресно, без взаимозачёта "
+                             "с общими тратами:")
+            for t in personal_debts:
+                lines.append(
+                    f"• {e(t['from_name'])} → {e(t['to_name'])}: {b(t['amount_display'])}")
 
     lines += ["", b("━━ ТРАТЫ ЗА ПЕРИОД ━━")]
     expenses = data.get("expenses") or []

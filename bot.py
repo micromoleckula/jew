@@ -243,6 +243,24 @@ def menu_keyboard(is_member: bool, currency: str, chat_id=None):
     return InlineKeyboardMarkup(rows)
 
 
+def _split_obligations(st: Store, chat_id: int):
+    """(shared_balances, personal_out_by_debtor) for reminders/digest."""
+    shared = st.shared_balances(chat_id)
+    personal_out: dict[int, int] = {}
+    for (debtor_id, _creditor_id), cents in st.personal_debts_map(chat_id).items():
+        personal_out[debtor_id] = personal_out.get(debtor_id, 0) + int(cents)
+    return shared, personal_out
+
+
+def _obligation_text(shared_debt: int, personal_debt: int, fmt) -> str:
+    if shared_debt and personal_debt:
+        return (f"{fmt(personal_debt)} (личный долг) и "
+                f"{fmt(shared_debt)} (общие траты)")
+    if personal_debt:
+        return f"{fmt(personal_debt)} (личный долг)"
+    return fmt(shared_debt)
+
+
 def render_main(st: Store, chat_id: int, viewer_id: int, rates: dict):
     bank = st.get_bank(chat_id) or {}
     members = st.list_members(chat_id)
@@ -253,8 +271,15 @@ def render_main(st: Store, chat_id: int, viewer_id: int, rates: dict):
         f"👥 В банке: {len(members)}/{st.max_members}",
     ]
     if member:
-        bal = st.balances(chat_id).get(viewer_id, 0)
+        balances = st.balances(chat_id)
+        bal = balances.get(viewer_id, 0)
+        shared_bal = st.shared_balances(chat_id).get(viewer_id, 0)
+        personal_bal = bal - shared_bal
         lines.append(f"💼 Твой баланс: <b>{fmt_signed_in(bal, currency, rates)}</b>")
+        if shared_bal and personal_bal:
+            lines.append(
+                f"🏦 По общим тратам: <b>{fmt_signed_in(shared_bal, currency, rates)}</b> · "
+                f"📌 Личные долги: <b>{fmt_signed_in(personal_bal, currency, rates)}</b>")
         if bal > 0:
             lines.append("Тебе должны — ты в плюсе 🙂")
         elif bal < 0:
@@ -279,6 +304,10 @@ def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
     currency = viewer_currency(st, chat_id, viewer_id)
     members = st.list_members(chat_id)
     balances = st.balances(chat_id)
+    shared_balances = st.shared_balances(chat_id)
+    personal_balances = {m["user_id"]: balances.get(m["user_id"], 0)
+                         - shared_balances.get(m["user_id"], 0)
+                         for m in members}
     lines = [f"💰 <b>Балансы</b> <i>(в {currency}, по текущему курсу)</i>", ""]
     ordered = sorted(members, key=lambda m: -balances.get(m["user_id"], 0))
     for m in ordered:
@@ -291,24 +320,38 @@ def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
             note = "должен"
         else:
             note = "в ноль"
+        shared_bal = shared_balances.get(m["user_id"], 0)
+        personal_bal = personal_balances.get(m["user_id"], 0)
+        if shared_bal and personal_bal:
+            note += (f"; общие {fmt_signed_in(shared_bal, currency, rates)}"
+                     f", личные {fmt_signed_in(personal_bal, currency, rates)}")
         line = f"• {esc(label)}: <b>{fmt_signed_in(bal, currency, rates)}</b> ({note}){mark}"
         if m.get("link_payer"):
             payer = next((x for x in members if x["user_id"] == m["link_payer"]), None)
             if payer:
                 line += f"\n  🔗 платит за него {esc(member_label(payer))}"
         lines.append(line)
-    transfers = simplify_debts(balances)
+    names = {m["user_id"]: member_label(m) for m in members}
+    transfers = simplify_debts(st.shared_balances(chat_id))
+    personal_pairs = st.personal_debts(chat_id)
     if transfers:
         lines.append("")
-        lines.append("↔️ <b>Проще всего так:</b>")
+        lines.append("↔️ <b>По общим тратам:</b>")
         for debtor, creditor, cents in transfers:
-            names = {m["user_id"]: member_label(m) for m in members}
+            lines.append(
+                f"• {esc(name_of(names, debtor))} → {esc(name_of(names, creditor))}: "
+                f"{fmt_in(cents, currency, rates)}"
+            )
+    if personal_pairs:
+        lines.append("")
+        lines.append("📌 <b>Личные долги:</b>")
+        for debtor, creditor, cents in personal_pairs:
             lines.append(
                 f"• {esc(name_of(names, debtor))} → {esc(name_of(names, creditor))}: "
                 f"{fmt_in(cents, currency, rates)}"
             )
     rows = [[InlineKeyboardButton("📊 Итоги месяца", callback_data="view:stats")]]
-    if transfers:
+    if transfers or personal_pairs:
         rows.append([InlineKeyboardButton(
             "🧹 Закрыть все долги", callback_data="settle_all")])
     rows.append([InlineKeyboardButton("↩️ Меню", callback_data="menu")])
@@ -887,18 +930,25 @@ def render_entry_categories(entry_id: int, active: str):
 
 def render_settle_all_confirm(st: Store, chat_id: int, viewer_id: int, rates: dict):
     currency = viewer_currency(st, chat_id, viewer_id)
-    balances = st.balances(chat_id)
     names = name_map(st, chat_id)
-    transfers = simplify_debts(balances)
+    transfers = simplify_debts(st.shared_balances(chat_id))
+    personal_pairs = st.personal_debts(chat_id)
     lines = [
         "🧹 <b>Закрыть все долги</b>",
         "",
         "Все долги в банке будут погашены от имени их должников, балансы станут нулевыми:",
         "",
     ]
-    for d, c, cents in transfers:
-        lines.append(f"• {esc(name_of(names, d))} → {esc(name_of(names, c))}: "
-                     f"{fmt_in(cents, currency, rates)}")
+    if transfers:
+        lines.append("🏦 <b>По общим тратам:</b>")
+        for d, c, cents in transfers:
+            lines.append(f"• {esc(name_of(names, d))} → {esc(name_of(names, c))}: "
+                         f"{fmt_in(cents, currency, rates)}")
+    if personal_pairs:
+        lines.append("📌 <b>Личные долги:</b>")
+        for d, c, cents in personal_pairs:
+            lines.append(f"• {esc(name_of(names, d))} → {esc(name_of(names, c))}: "
+                         f"{fmt_in(cents, currency, rates)}")
     lines += ["", "Продолжить?"]
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("🧹 Да, закрыть все", callback_data="settle_all:yes"),
@@ -1425,18 +1475,39 @@ async def start_expense_prompt(update, ctx):
 
 
 # ------------------------------------------------------------- settlements
+def _settle_scope(draft: dict) -> str:
+    return "personal" if draft.get("scope") == "personal" else "shared"
+
+
 def render_settle_debtors(st: Store, chat_id: int, viewer_id: int, rates: dict):
     currency = viewer_currency(st, chat_id, viewer_id)
-    balances = st.balances(chat_id)
+    shared = st.shared_balances(chat_id)
+    pair_map = st.personal_debts_map(chat_id)
+    outgoing: dict[int, int] = {}
+    for (debtor_id, _creditor_id), cents in pair_map.items():
+        outgoing[debtor_id] = outgoing.get(debtor_id, 0) + cents
     members = st.list_members(chat_id)
-    debtors = [m for m in members if balances.get(m["user_id"], 0) < 0]
-    lines = ["💸 <b>Оплатить долг</b>", "", "Чей долг закрываем?"]
+    shared_debtors = [m for m in members if shared.get(m["user_id"], 0) < 0]
+    personal_debtors = [m for m in members if outgoing.get(m["user_id"], 0) > 0]
+    lines = ["💸 <b>Оплатить долг</b>", ""]
     rows = []
-    for m in debtors:
-        debt = -balances[m["user_id"]]
-        label = f"{short(member_label(m), 12)} — {fmt_in(debt, currency, rates)}"
-        rows.append([InlineKeyboardButton(label, callback_data=f"set:debtor:{m['user_id']}")])
-    if not rows:
+    if shared_debtors:
+        lines.append("🏦 <b>По общим тратам</b> — чей долг закрываем?")
+        for m in shared_debtors:
+            debt = -shared[m["user_id"]]
+            label = f"🏦 {short(member_label(m), 12)} — {fmt_in(debt, currency, rates)}"
+            rows.append([InlineKeyboardButton(
+                label, callback_data=f"set:debtor:{m['user_id']}")])
+    if personal_debtors:
+        if shared_debtors:
+            lines.append("")
+        lines.append("📌 <b>Личные долги</b> — чей долг закрываем?")
+        for m in personal_debtors:
+            debt = outgoing[m["user_id"]]
+            label = f"📌 {short(member_label(m), 12)} — {fmt_in(debt, currency, rates)}"
+            rows.append([InlineKeyboardButton(
+                label, callback_data=f"set:debtor:personal:{m['user_id']}")])
+    if not shared_debtors and not personal_debtors:
         lines.append("Долгов нет 🎉")
     rows.append([InlineKeyboardButton("↩️ Меню", callback_data="menu")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
@@ -1445,9 +1516,11 @@ def render_settle_debtors(st: Store, chat_id: int, viewer_id: int, rates: dict):
 def render_settle_payers(st: Store, chat_id: int, draft: dict):
     members = st.list_members(chat_id)
     names = {m["user_id"]: member_label(m) for m in members}
+    kind = "личный долг" if _settle_scope(draft) == "personal" else "долг"
     text = (
         "💸 <b>Оплатить долг</b>\n\n"
         f"Долг закрывает: <b>{esc(name_of(names, draft['debtor']))}</b>\n"
+        f"Тип: {kind}\n"
         "Кто платит? (можно за другого — его доля спишется как подарок, баланс плательщика не меняется)"
     )
     rows = []
@@ -1467,10 +1540,33 @@ def render_settle_payers(st: Store, chat_id: int, draft: dict):
 
 
 def _settle_limits(st: Store, chat_id: int, draft: dict):
-    """(debt, creditor or None, spendable limit) for a settlement draft."""
-    balances = st.balances(chat_id)
+    """(debt, creditor or None, spendable limit) for a settlement draft.
+
+    Shared expenses use group net balances; personal debts use the exact
+    debtor->creditor pair without cross-member netting.
+    """
     debtor = draft.get("debtor")
-    debt = max(0, -int(balances.get(int(debtor), 0))) if debtor is not None else 0
+    if debtor is None:
+        return 0, None, 0
+    debtor = int(debtor)
+    if _settle_scope(draft) == "personal":
+        pair_map = st.personal_debts_map(chat_id)
+        total = sum(cents for (d, _c), cents in pair_map.items() if d == debtor)
+        raw = draft.get("creditor")
+        if raw is None:
+            return total, None, 0
+        try:
+            creditor = int(raw)
+        except Exception:
+            return total, None, 0
+        if (creditor == debtor or not st.get_member(chat_id, creditor)):
+            return total, None, 0
+        owed = pair_map.get((debtor, creditor), 0)
+        if owed <= 0:
+            return total, None, 0
+        return total, creditor, owed
+    balances = st.shared_balances(chat_id)
+    debt = max(0, -int(balances.get(debtor, 0)))
     raw = draft.get("creditor")
     if raw is None:
         return debt, None, debt
@@ -1487,34 +1583,59 @@ def _settle_limits(st: Store, chat_id: int, draft: dict):
 def render_settle_amount(st: Store, chat_id: int, viewer_id: int, draft: dict, rates: dict):
     currency = viewer_currency(st, chat_id, viewer_id)
     names = name_map(st, chat_id)
-    balances = st.balances(chat_id)
+    scope = _settle_scope(draft)
+    pair_map = st.personal_debts_map(chat_id)
+    shared = st.shared_balances(chat_id)
+    debtor_id = int(draft["debtor"])
     debt, creditor, limit = _settle_limits(st, chat_id, draft)
-    lines = [
-        "💸 <b>Оплатить долг</b>",
-        "",
-        f"Долг <b>{esc(name_of(names, draft['debtor']))}</b>: "
-        f"<b>{fmt_in(debt, currency, rates)}</b>",
-        f"Платит <b>{esc(name_of(names, draft.get('payer')))}</b>",
-    ]
-    if creditor is not None:
-        lines.append(
-            f"Кому: <b>{esc(name_of(names, creditor))}</b> "
-            f"(ему должны {fmt_in(balances.get(creditor, 0), currency, rates)})")
-        lines.append(f"Можно отдать до <b>{fmt_in(limit, currency, rates)}</b>")
+    if scope == "personal":
+        lines = [
+            "💸 <b>Оплатить личный долг</b>",
+            "",
+            f"Долг <b>{esc(name_of(names, debtor_id))}</b>: "
+            f"<b>{fmt_in(debt, currency, rates)}</b>",
+            f"Платит <b>{esc(name_of(names, draft.get('payer')))}</b>",
+        ]
+        if creditor is not None:
+            direct = pair_map.get((debtor_id, creditor), 0)
+            lines.append(
+                f"Кому: <b>{esc(name_of(names, creditor))}</b> "
+                f"(лично ему должен {fmt_in(direct, currency, rates)})")
+            lines.append(f"Можно отдать до <b>{fmt_in(limit, currency, rates)}</b>")
+        else:
+            lines.append("Кому: <b>выбери получателя личного долга</b>")
+            lines.append("<i>Личные долги не смешиваются с общими тратами.</i>")
     else:
-        lines.append("Кому: <b>всем кредиторам пропорционально</b>")
-        lines.append("<i>Можно выбрать одного человека — тогда долг уйдёт только ему.</i>")
+        lines = [
+            "💸 <b>Оплатить долг</b>",
+            "",
+            f"Долг <b>{esc(name_of(names, debtor_id))}</b>: "
+            f"<b>{fmt_in(debt, currency, rates)}</b>",
+            f"Платит <b>{esc(name_of(names, draft.get('payer')))}</b>",
+        ]
+        if creditor is not None:
+            lines.append(
+                f"Кому: <b>{esc(name_of(names, creditor))}</b> "
+                f"(ему должны {fmt_in(shared.get(creditor, 0), currency, rates)})")
+            lines.append(f"Можно отдать до <b>{fmt_in(limit, currency, rates)}</b>")
+        else:
+            lines.append("Кому: <b>всем кредиторам пропорционально</b>")
+            lines.append("<i>Можно выбрать одного человека — тогда долг уйдёт только ему.</i>")
 
     rows = []
-    all_btn = ("✅ " if creditor is None else "") + "🤝 Всем пропорционально"
-    rows.append([InlineKeyboardButton(all_btn, callback_data="set:creditor:all")])
+    if scope != "personal":
+        all_btn = ("✅ " if creditor is None else "") + "🤝 Всем пропорционально"
+        rows.append([InlineKeyboardButton(all_btn, callback_data="set:creditor:all")])
     creditor_row = []
     members = st.list_members(chat_id)
     for m in members:
         uid = int(m["user_id"])
-        if uid == int(draft["debtor"]):
+        if uid == debtor_id:
             continue
-        owed = int(balances.get(uid, 0))
+        if scope == "personal":
+            owed = int(pair_map.get((debtor_id, uid), 0))
+        else:
+            owed = int(shared.get(uid, 0))
         if owed <= 0:
             continue
         mark = " ✅" if uid == creditor else ""
@@ -1538,6 +1659,7 @@ def render_settle_confirm(st: Store, chat_id: int, viewer_id: int, draft: dict, 
     currency = viewer_currency(st, chat_id, viewer_id)
     names = name_map(st, chat_id)
     _, creditor, _ = _settle_limits(st, chat_id, draft)
+    personal_scope = _settle_scope(draft) == "personal"
     lines = [
         "💸 <b>Подтвердить оплату долга</b>",
         "",
@@ -1549,6 +1671,8 @@ def render_settle_confirm(st: Store, chat_id: int, viewer_id: int, draft: dict, 
         lines.append(f"Получатель: <b>{esc(name_of(names, creditor))}</b>")
     else:
         lines.append("Распределение: <b>всем кредиторам пропорционально</b>")
+    if personal_scope:
+        lines += ["", "<i>Личный долг: учитывается отдельно от общих трат.</i>"]
     lines += ["", "Долг спишется, кредиторам вернутся их суммы."]
     text = "\n".join(lines)
     kb = InlineKeyboardMarkup([[
@@ -2074,16 +2198,19 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"\nБаланс {esc(name_of(names, debtor_id))}: "
                 f"{fmt_signed_in(debtor_before, currency, rates)} → "
                 f"{fmt_signed_in(debtor_after, currency, rates)}"
-                " <i>(долг наложился на прежний баланс)</i>")
+                " <i>(итог; личный долг лёг на прежний баланс, "
+                "но учитывается отдельно)</i>")
         else:
             balance_line = (
                 f"\nБаланс {esc(name_of(names, debtor_id))}: "
-                f"{fmt_signed_in(debtor_after, currency, rates)}")
+                f"{fmt_signed_in(debtor_after, currency, rates)}"
+                " <i>(личный долг учитывается отдельно)</i>")
         text = (
-            "✅ <b>Долг повешен</b>\n\n"
+            "✅ <b>Личный долг добавлен</b>\n\n"
             f"📌 <b>{esc(name_of(names, debtor_id))}</b> должен(на) "
             f"<b>{esc(name_of(names, creditor_id))}</b> — {format_money(minor, code)}"
             + (f" ≈ {fmt_in(amount_base, currency, rates)}" if code != currency else "")
+            + "\n<i>Учитывается отдельно от общих трат.</i>"
             + balance_line
         )
         kb = InlineKeyboardMarkup(
@@ -2439,18 +2566,25 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "remind":
-        balances = st.balances(chat_id)
+        shared, personal_out = _split_obligations(st, chat_id)
         members = st.list_members(chat_id)
-        debtors = [m for m in members if balances.get(m["user_id"], 0) < 0]
+        debtors = []
+        for m in members:
+            uid = int(m["user_id"])
+            shared_debt = max(0, -int(shared.get(uid, 0)))
+            personal_debt = int(personal_out.get(uid, 0))
+            if shared_debt or personal_debt:
+                debtors.append((m, shared_debt, personal_debt))
         if not debtors:
             await alert("Долгов нет — напоминать некому 🎉")
             return
         style = st.get_reminder_style(chat_id)
         seed = f"{chat_id}:{int(time.time() // 86400)}"
         lines = []
-        for m in debtors:
+        for m, shared_debt, personal_debt in debtors:
             code = m.get("currency") or "USD"
-            total = fmt_in(-balances[m["user_id"]], code, rates)
+            total = _obligation_text(
+                shared_debt, personal_debt, lambda c: fmt_in(c, code, rates))
             lines.append(extras.nudge_line(seed + ":" + str(m["user_id"]), style=style).format(
                 name=esc(member_label(m)), total=total))
         text = "\n".join(lines)
@@ -2484,7 +2618,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "settle_all":
-        if not st.balances(chat_id) or all(v >= 0 for v in st.balances(chat_id).values()):
+        if not simplify_debts(st.shared_balances(chat_id)) and not st.personal_debts(chat_id):
             await alert("Долгов нет — все в расчёте 🎉")
             return
         text, kb = render_settle_all_confirm(st, chat_id, user_id, rates)
@@ -2493,15 +2627,27 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "settle_all:yes":
-        balances = st.balances(chat_id)
-        debtors = [(uid, -cents) for uid, cents in balances.items() if cents < 0]
-        if not debtors:
+        shared_transfers = simplify_debts(st.shared_balances(chat_id))
+        personal_pairs = st.personal_debts(chat_id)
+        if not shared_transfers and not personal_pairs:
             await alert("Долгов уже нет 🎉")
             return
-        for uid, debt in debtors:
-            if st.get_member(chat_id, uid):
+        for debtor_id, creditor_id, cents in shared_transfers:
+            if (st.get_member(chat_id, debtor_id)
+                    and st.get_member(chat_id, creditor_id)):
                 try:
-                    st.add_settlement(chat_id, uid, uid, debt)
+                    st.add_settlement(
+                        chat_id, debtor_id, debtor_id, cents,
+                        creditor=creditor_id, scope="shared")
+                except ValueError:
+                    pass
+        for debtor_id, creditor_id, cents in personal_pairs:
+            if (st.get_member(chat_id, debtor_id)
+                    and st.get_member(chat_id, creditor_id)):
+                try:
+                    st.add_settlement(
+                        chat_id, debtor_id, debtor_id, cents,
+                        creditor=creditor_id, scope="personal")
                 except ValueError:
                     pass
         clear_state(st, chat_id, user_id)
@@ -3037,8 +3183,29 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         draft = dict(state.get("draft") or {})
         rest = data[4:]
         if rest.startswith("debtor:"):
-            draft["debtor"] = int(rest.split(":", 1)[1])
+            raw_target = rest.split(":", 1)[1]
+            scope = "shared"
+            if raw_target.startswith("personal:"):
+                scope = "personal"
+                raw_target = raw_target.split(":", 1)[1]
+            try:
+                debtor_id = int(raw_target)
+            except ValueError:
+                await alert("Некорректный должник.")
+                return
+            draft["debtor"] = debtor_id
+            draft["scope"] = scope
             draft.pop("creditor", None)
+            if scope == "personal":
+                pairs = st.personal_debts_map(chat_id)
+                targets = sorted(
+                    ((c, cents) for (d, c), cents in pairs.items()
+                     if d == debtor_id),
+                    key=lambda x: (-x[1], x[0]))
+                if not targets:
+                    await alert("У этого участника нет личного долга.")
+                    return
+                draft["creditor"] = targets[0][0]
             draft.setdefault("payer", user_id)
             set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
             text, kb = render_settle_payers(st, chat_id, draft)
@@ -3054,7 +3221,11 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         if rest.startswith("creditor:"):
             raw_creditor = rest.split(":", 1)[1]
+            scope = _settle_scope(draft)
             if raw_creditor == "all":
+                if scope == "personal":
+                    await alert("Для личного долга выбери конкретного получателя.")
+                    return
                 draft.pop("creditor", None)
             else:
                 try:
@@ -3062,11 +3233,15 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 except ValueError:
                     await alert("Некорректный получатель.")
                     return
-                balances = st.balances(chat_id)
                 if creditor_id == draft.get("debtor"):
                     await alert("Должник не может платить сам себе.")
                     return
-                if balances.get(creditor_id, 0) <= 0:
+                if scope == "personal":
+                    owed = st.personal_debts_map(chat_id).get(
+                        (int(draft["debtor"]), creditor_id), 0)
+                else:
+                    owed = st.shared_balances(chat_id).get(creditor_id, 0)
+                if owed <= 0:
                     await alert("Этому участнику ничего не должны.")
                     return
                 draft["creditor"] = creditor_id
@@ -3121,9 +3296,10 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await alert("Оплата устарела, начни заново.")
                 return
             creditor = draft.get("creditor")
+            scope = _settle_scope(draft)
             try:
                 st.add_settlement(chat_id, draft["payer"], draft["debtor"],
-                                  int(amount), creditor=creditor)
+                                  int(amount), creditor=creditor, scope=scope)
             except ValueError as exc:
                 await alert(str(exc))
                 return
@@ -3261,9 +3437,14 @@ async def run_housekeeping(app, now=None, force: bool = False, force_digest: boo
                 if due:
                     members = st.list_members(chat_id)
                     if len(members) >= 2:
-                        balances = st.balances(chat_id)
-                        debtors = [m for m in members
-                                   if balances.get(m["user_id"], 0) < 0]
+                        shared, personal_out = _split_obligations(st, chat_id)
+                        debtors = []
+                        for m in members:
+                            uid = int(m["user_id"])
+                            shared_debt = max(0, -int(shared.get(uid, 0)))
+                            personal_debt = int(personal_out.get(uid, 0))
+                            if shared_debt or personal_debt:
+                                debtors.append((m, shared_debt, personal_debt))
                         week = st.expenses_since(chat_id, ts - 7 * 86400)
                         week_total = sum(int(r["amount_base"]) for r in week)
                         if debtors or week_total:
@@ -3281,9 +3462,11 @@ async def run_housekeeping(app, now=None, force: bool = False, force_digest: boo
                                     lines.append("🕴 Должники перед семьёй:")
                                 else:
                                     lines.append("Долги:")
-                                for m in debtors:
+                                for m, shared_debt, personal_debt in debtors:
                                     code = m.get("currency") or "USD"
-                                    total = fmt_in(-balances[m["user_id"]], code, rates)
+                                    total = _obligation_text(
+                                        shared_debt, personal_debt,
+                                        lambda c, code=code: fmt_in(c, code, rates))
                                     lines.append(f"• {esc(member_label(m))} — <b>{total}</b>")
                             else:
                                 lines.append(extras.digest_clear_line(

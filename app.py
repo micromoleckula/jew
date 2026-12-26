@@ -336,6 +336,12 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
         base["viewer"] = {"id": user_id}
         return base
     balances = st.balances(chat_id)
+    shared_balances = st.shared_balances(chat_id)
+    personal_map = st.personal_debts_map(chat_id)
+    personal_balances = {m["user_id"]: 0 for m in members}
+    for (debtor_id, creditor_id), cents in personal_map.items():
+        personal_balances[debtor_id] = personal_balances.get(debtor_id, 0) - cents
+        personal_balances[creditor_id] = personal_balances.get(creditor_id, 0) + cents
     names = {m["user_id"]: _label(m) for m in members}
     receipts = st.receipt_ids(chat_id)
     history_rows = st.history(chat_id, 20, 0)
@@ -377,6 +383,8 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
             "id": m["user_id"],
             "name": names[m["user_id"]],
             "balance_base": balances.get(m["user_id"], 0),
+            "shared_balance_base": shared_balances.get(m["user_id"], 0),
+            "personal_balance_base": personal_balances.get(m["user_id"], 0),
             "link_payer": m.get("link_payer"),
         } for m in members],
         "total_base": st.total_expenses_base(chat_id),
@@ -386,7 +394,14 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
             "to_id": c,
             "to_name": names.get(c, str(c)),
             "amount_base": v,
-        } for d, c, v in simplify_debts(balances)],
+        } for d, c, v in simplify_debts(shared_balances)],
+        "personal_debts": [{
+            "from_id": d,
+            "from_name": names.get(d, str(d)),
+            "to_id": c,
+            "to_name": names.get(c, str(c)),
+            "amount_base": v,
+        } for d, c, v in st.personal_debts(chat_id)],
         "history": history,
         "history_total": st.history_count(chat_id),
         "deleted": deleted,
@@ -498,13 +513,13 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             raise ApiError(400, "Выбери, чей долг и кто платит")
         if not st.get_member(chat_id, debtor_id) or not st.get_member(chat_id, payer_id):
             raise ApiError(400, "Участник не найден в банке")
-        balances = st.balances(chat_id)
-        debt = -balances.get(debtor_id, 0)
-        if debt <= 0:
-            raise ApiError(400, "У этого участника нет долга")
+        scope = str(body.get("scope") or "shared").strip().lower()
+        if scope not in ("shared", "personal"):
+            raise ApiError(400, "Неизвестный тип долга")
         creditor_id = None
-        limit_base = debt
-        if body.get("creditor_id") is not None:
+        if scope == "personal":
+            if body.get("creditor_id") is None:
+                raise ApiError(400, "Выбери, кому отдаём личный долг")
             try:
                 creditor_id = int(body.get("creditor_id"))
             except Exception:
@@ -513,10 +528,30 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
                 raise ApiError(400, "Должник не может платить долг самому себе")
             if not st.get_member(chat_id, creditor_id):
                 raise ApiError(400, "Получатель не найден в банке")
-            credit = balances.get(creditor_id, 0)
-            if credit <= 0:
+            owed = st.personal_debts_map(chat_id).get((debtor_id, creditor_id), 0)
+            if owed <= 0:
                 raise ApiError(400, "Этому участнику ничего не должны")
-            limit_base = min(debt, credit)
+            debt = owed
+            limit_base = owed
+        else:
+            shared = st.shared_balances(chat_id)
+            debt = -shared.get(debtor_id, 0)
+            if debt <= 0:
+                raise ApiError(400, "У этого участника нет долга")
+            limit_base = debt
+            if body.get("creditor_id") is not None:
+                try:
+                    creditor_id = int(body.get("creditor_id"))
+                except Exception:
+                    raise ApiError(400, "Некорректный получатель платежа")
+                if creditor_id == debtor_id:
+                    raise ApiError(400, "Должник не может платить долг самому себе")
+                if not st.get_member(chat_id, creditor_id):
+                    raise ApiError(400, "Получатель не найден в банке")
+                credit = shared.get(creditor_id, 0)
+                if credit <= 0:
+                    raise ApiError(400, "Этому участнику ничего не должны")
+                limit_base = min(debt, credit)
         if body.get("full"):
             amount_base = limit_base
         else:
@@ -534,7 +569,7 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
                 raise ApiError(400, "Сумма больше долга")
         try:
             st.add_settlement(chat_id, payer_id, debtor_id, amount_base,
-                              creditor=creditor_id)
+                              creditor=creditor_id, scope=scope)
         except ValueError as exc:
             raise ApiError(400, str(exc))
         paid = format_money(amount_base, "USD")
@@ -555,7 +590,7 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
                     f"<b>{esc(names.get(debtor_id, debtor_id))}</b> — <b>{paid}</b>")
         await _notify(chat_id, note)
         return {"ok": True, "amount_base": amount_base,
-                "creditor_id": creditor_id}
+                "creditor_id": creditor_id, "scope": scope}
 
     if action == "debt":
         try:
@@ -582,11 +617,12 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         after = st.balances(chat_id)
         debtor_before = int(before.get(debtor_id, 0))
         debtor_after = int(after.get(debtor_id, 0))
-        note = (f"📌 Долг: <b>{esc(names.get(debtor_id, debtor_id))}</b> → "
+        note = (f"📌 Личный долг: <b>{esc(names.get(debtor_id, debtor_id))}</b> → "
                 f"<b>{esc(names.get(creditor_id, creditor_id))}</b> — "
                 f"<b>{format_money(minor, currency)}</b>")
         if title != "Долг":
             note += f" · {esc(title)}"
+        note += "\n<i>Учитывается отдельно от общих трат.</i>"
         if debtor_before != 0:
             def _signed_in_debt_currency(base_cents):
                 val = from_base_cents(base_cents, currency, rates)
@@ -594,7 +630,8 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
                 return sign + format_money(val, currency)
             note += (f"\nБаланс {esc(names.get(debtor_id, debtor_id))}: "
                      f"{_signed_in_debt_currency(debtor_before)} → "
-                     f"{_signed_in_debt_currency(debtor_after)}")
+                     f"{_signed_in_debt_currency(debtor_after)}"
+                     " <i>(итог; личный долг учитывается отдельно)</i>")
         await _notify(chat_id, note)
         return {
             "ok": True, "entry_id": entry_id,
@@ -716,19 +753,30 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         return {"ok": True}
 
     if action == "settle_all":
-        balances = st.balances(chat_id)
-        debtors = sorted(
-            [(uid, -cents) for uid, cents in balances.items() if cents < 0],
-            key=lambda x: (-x[1], x[0]),
-        )
-        if not debtors:
+        shared_transfers = simplify_debts(st.shared_balances(chat_id))
+        personal_pairs = st.personal_debts(chat_id)
+        if not shared_transfers and not personal_pairs:
             raise ApiError(400, "Долгов нет — все в расчёте 🎉")
         closed = 0
-        for debtor_id, debt in debtors:
-            if not st.get_member(chat_id, debtor_id):
+        for debtor_id, creditor_id, cents in shared_transfers:
+            if (not st.get_member(chat_id, debtor_id)
+                    or not st.get_member(chat_id, creditor_id)):
                 continue
             try:
-                st.add_settlement(chat_id, debtor_id, debtor_id, debt)
+                st.add_settlement(
+                    chat_id, debtor_id, debtor_id, cents,
+                    creditor=creditor_id, scope="shared")
+                closed += 1
+            except ValueError:
+                pass
+        for debtor_id, creditor_id, cents in personal_pairs:
+            if (not st.get_member(chat_id, debtor_id)
+                    or not st.get_member(chat_id, creditor_id)):
+                continue
+            try:
+                st.add_settlement(
+                    chat_id, debtor_id, debtor_id, cents,
+                    creditor=creditor_id, scope="personal")
                 closed += 1
             except ValueError:
                 pass
@@ -757,18 +805,37 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         return {"ok": True, "sent": True, "ym": ym}
 
     if action == "remind":
-        balances = st.balances(chat_id)
-        debtors = [m for m in st.list_members(chat_id)
-                   if balances.get(m["user_id"], 0) < 0]
+        shared = st.shared_balances(chat_id)
+        personal_out: dict[int, int] = {}
+        for (debtor_id, _creditor_id), cents in st.personal_debts_map(chat_id).items():
+            personal_out[int(debtor_id)] = personal_out.get(int(debtor_id), 0) + int(cents)
+        debtors = []
+        for m in st.list_members(chat_id):
+            uid = int(m["user_id"])
+            shared_debt = max(0, -int(shared.get(uid, 0)))
+            personal_debt = int(personal_out.get(uid, 0))
+            if shared_debt or personal_debt:
+                debtors.append((m, shared_debt, personal_debt))
         if not debtors:
             raise ApiError(400, "Долгов нет — напоминать некому 🎉")
         currency = (st.get_member(chat_id, user_id) or {}).get("currency") or "USD"
         rates = await _rates(st)
         style = st.get_reminder_style(chat_id)
         seed = f"{chat_id}:{int(time.time() // 86400)}"
+
+        def _amt(cents):
+            return format_money(
+                from_base_cents(int(cents), currency, rates), currency)
+
         lines = []
-        for m in debtors:
-            total = format_money(from_base_cents(-balances[m["user_id"]], currency, rates), currency)
+        for m, shared_debt, personal_debt in debtors:
+            if shared_debt and personal_debt:
+                total = (f"{_amt(personal_debt)} (личный долг) и "
+                         f"{_amt(shared_debt)} (общие траты)")
+            elif personal_debt:
+                total = f"{_amt(personal_debt)} (личный долг)"
+            else:
+                total = _amt(shared_debt)
             lines.append(extras.nudge_line(seed + ":" + str(m["user_id"]), style=style).format(
                 name=esc(_label(m)), total=total))
         text = "\n".join(lines)
