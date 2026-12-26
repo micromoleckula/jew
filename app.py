@@ -15,11 +15,12 @@ Vercel's Python runtime loads the module-level ``app`` (FastAPI/ASGI):
   beyond BOT_TOKEN + DATABASE_URL already used by the bot; the public
   base URL for WebApp buttons is derived from the webhook request Host
   (WEBAPP_URL / APP_URL env still override it).
-- ``POST /api/update|delete|restore|settle_all|remind|template/add|template/delete|recurring/add|recurring/delete|receipt``,
-  ``GET /api/history|receipt|export`` — editing, soft delete + restore within
+- ``POST /api/update|delete|restore|settle_all|remind|template/add|template/delete|recurring/add|recurring/delete|receipt|statement_send``,
+  ``GET /api/history|receipt|export|statement`` — editing, soft delete + restore within
   24h, categories/stats, templates, recurring payments, receipts (<=2MB data
-  URL), CSV export, “close all debts”, chat reminders. Permissions: author or
-  payer (settlement debtor for gift settlements); enforced server-side.
+  URL), CSV export, statement/report (text/CSV/JSON), “close all debts”, chat
+  reminders. Permissions: author or payer (settlement debtor for gift
+  settlements); enforced server-side.
 - ``GET /api/cron`` — housekeeping (purge old trash, monthly recurring
   reminders, weekly digest). Optional ``CRON_SECRET``; Vercel Cron calls it
   daily via vercel.json. Housekeeping also piggybacks on webhook updates
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import io
 import logging
 import os
 import time
@@ -45,6 +47,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     MenuButtonWebApp,
     Update,
     WebAppInfo,
@@ -52,6 +55,7 @@ from telegram import (
 
 import bot as botmod
 import extras
+import statement as statement_mod
 from bot import build_application, esc, get_token, load_env, make_store, post_init, set_webapp_base
 from money import (
     CURRENCIES,
@@ -242,6 +246,26 @@ def _valid_amount_minor(amount_str) -> int:
     return minor
 
 
+async def _send_statement_to_chat(chat_id: int, text: str, bank_title: str,
+                                  period_label: str, slug: str):
+    """Send the full statement to the chat: as a message if it fits, else
+    as a .txt document with a short caption."""
+    ptb_app = await _ensure_initialized()
+    if len(text) <= 4000:
+        await ptb_app.bot.send_message(chat_id=chat_id, text=text, parse_mode=None)
+        return
+    await ptb_app.bot.send_message(
+        chat_id=chat_id, parse_mode="HTML",
+        text=(f"📄 <b>Выписка · {botmod.esc(bank_title)}</b>\n"
+              f"<i>{botmod.esc(period_label)}</i>\n\n"
+              "Полная выписка во вложении 👇"))
+    buf = io.BytesIO(text.encode("utf-8"))
+    await ptb_app.bot.send_document(
+        chat_id=chat_id,
+        document=InputFile(buf, filename=f"statement-{slug}.txt"),
+        caption="📄 Выписка по банку")
+
+
 async def _notify(chat_id: int, text: str):
     """Best-effort short chat notification about a Mini App action."""
     try:
@@ -258,8 +282,9 @@ async def _notify(chat_id: int, text: str):
 
 
 # --------------------------------------------------------------------- API
-def _entry_dict(r: dict, names: dict, viewer_id: int, receipts: set | None = None) -> dict:
-    return {
+def _entry_dict(r: dict, names: dict, viewer_id: int, receipts: set | None = None,
+                allocs: dict | None = None) -> dict:
+    item = {
         "id": r["id"],
         "kind": r["kind"],
         "title": r["title"],
@@ -276,6 +301,20 @@ def _entry_dict(r: dict, names: dict, viewer_id: int, receipts: set | None = Non
         "has_receipt": bool(receipts and r["id"] in receipts),
         "can_modify": bool(Store.can_modify(r, viewer_id)),
     }
+    if r["kind"] == "settlement":
+        raw = (allocs or {}).get(int(r["id"]), [])
+        item["allocations"] = [{
+            "creditor_id": int(c),
+            "creditor_name": names.get(c, str(c)),
+            "amount_base": int(v),
+        } for c, v in raw]
+        if len(raw) == 1:
+            item["creditor_id"] = int(raw[0][0])
+            item["creditor_name"] = names.get(raw[0][0], str(raw[0][0]))
+        else:
+            item["creditor_id"] = None
+            item["creditor_name"] = ""
+    return item
 
 
 def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
@@ -299,13 +338,17 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
     balances = st.balances(chat_id)
     names = {m["user_id"]: _label(m) for m in members}
     receipts = st.receipt_ids(chat_id)
+    history_rows = st.history(chat_id, 20, 0)
+    deleted_rows = st.list_deleted(chat_id)
+    allocs = st.settlement_allocations_map(
+        chat_id, [r["id"] for r in history_rows + deleted_rows])
     history = [
-        _entry_dict(r, names, user_id, receipts)
-        for r in st.history(chat_id, 20, 0)
+        _entry_dict(r, names, user_id, receipts, allocs)
+        for r in history_rows
     ]
     deleted = []
-    for r in st.list_deleted(chat_id):
-        item = _entry_dict(r, names, user_id, receipts)
+    for r in deleted_rows:
+        item = _entry_dict(r, names, user_id, receipts, allocs)
         item["deleted_at"] = r.get("deleted_at")
         deleted.append(item)
     recurring = []
@@ -455,11 +498,27 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             raise ApiError(400, "Выбери, чей долг и кто платит")
         if not st.get_member(chat_id, debtor_id) or not st.get_member(chat_id, payer_id):
             raise ApiError(400, "Участник не найден в банке")
-        debt = -st.balances(chat_id).get(debtor_id, 0)
+        balances = st.balances(chat_id)
+        debt = -balances.get(debtor_id, 0)
         if debt <= 0:
             raise ApiError(400, "У этого участника нет долга")
+        creditor_id = None
+        limit_base = debt
+        if body.get("creditor_id") is not None:
+            try:
+                creditor_id = int(body.get("creditor_id"))
+            except Exception:
+                raise ApiError(400, "Некорректный получатель платежа")
+            if creditor_id == debtor_id:
+                raise ApiError(400, "Должник не может платить долг самому себе")
+            if not st.get_member(chat_id, creditor_id):
+                raise ApiError(400, "Получатель не найден в банке")
+            credit = balances.get(creditor_id, 0)
+            if credit <= 0:
+                raise ApiError(400, "Этому участнику ничего не должны")
+            limit_base = min(debt, credit)
         if body.get("full"):
-            amount_base = debt
+            amount_base = limit_base
         else:
             currency = str(body.get("currency") or "USD").upper()
             if currency not in CURRENCIES:
@@ -467,18 +526,36 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             minor = _valid_amount_minor(body.get("amount"))
             amount_base = to_base_cents(
                 minor, currency, await _rates(st, required=True))
-            if amount_base > debt:
+            if amount_base > limit_base:
+                if creditor_id is not None and amount_base > debt:
+                    raise ApiError(400, "Сумма больше долга")
+                if creditor_id is not None:
+                    raise ApiError(400, "Сумма больше того, что должны выбранному получателю")
                 raise ApiError(400, "Сумма больше долга")
-        st.add_settlement(chat_id, payer_id, debtor_id, amount_base)
+        try:
+            st.add_settlement(chat_id, payer_id, debtor_id, amount_base,
+                              creditor=creditor_id)
+        except ValueError as exc:
+            raise ApiError(400, str(exc))
         paid = format_money(amount_base, "USD")
-        if payer_id == debtor_id:
+        if creditor_id is not None:
+            who = esc(names.get(creditor_id, creditor_id))
+            if payer_id == debtor_id:
+                note = (f"💸 <b>{esc(names.get(payer_id, payer_id))}</b> "
+                        f"отдал(а) долг <b>{who}</b> — <b>{paid}</b>")
+            else:
+                note = (f"🎁 <b>{esc(names.get(payer_id, payer_id))}</b> погасил(а) долг "
+                        f"<b>{esc(names.get(debtor_id, debtor_id))}</b> перед "
+                        f"<b>{who}</b> — <b>{paid}</b>")
+        elif payer_id == debtor_id:
             note = (f"💸 <b>{esc(names.get(payer_id, payer_id))}</b> "
                     f"закрыл(а) свой долг — <b>{paid}</b>")
         else:
             note = (f"🎁 <b>{esc(names.get(payer_id, payer_id))}</b> погасил(а) долг "
                     f"<b>{esc(names.get(debtor_id, debtor_id))}</b> — <b>{paid}</b>")
         await _notify(chat_id, note)
-        return {"ok": True}
+        return {"ok": True, "amount_base": amount_base,
+                "creditor_id": creditor_id}
 
     if action == "debt":
         try:
@@ -642,6 +719,24 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             f"🧹 <b>{esc(names.get(user_id, user_id))}</b> закрыл(а) все долги — "
             f"в банке ноль 🎉")
         return {"ok": True, "closed": closed}
+
+    if action == "statement_send":
+        raw_ym = str(body.get("ym") or "").strip()
+        ym = statement_mod.normalize_ym(raw_ym)
+        if ym == "":
+            raise ApiError(400, "Некорректный месяц")
+        rates = await _rates(st)
+        data = statement_mod.build_statement(
+            st, chat_id, user_id, rates, ym=ym)
+        text = statement_mod.render_statement(data, html_mode=False)
+        try:
+            await _send_statement_to_chat(
+                chat_id, text, data["bank_title"], data["period"]["label"],
+                "all" if ym is None else ym)
+        except Exception:
+            log.exception("statement send failed")
+            raise ApiError(400, "Не получилось отправить выписку в чат")
+        return {"ok": True, "sent": True, "ym": ym}
 
     if action == "remind":
         balances = st.balances(chat_id)
@@ -889,10 +984,12 @@ async def api_history(request: Request):
         rows = st.history_filtered(chat_id, kind, member_id, ym, q, limit, offset)
         names = {m["user_id"]: _label(m) for m in st.list_members(chat_id)}
         receipts = st.receipt_ids(chat_id)
+        allocs = st.settlement_allocations_map(chat_id, [r["id"] for r in rows])
         total = st.history_filtered_count(chat_id, kind, member_id, ym, q)
         return {
             "ok": True,
-            "items": [_entry_dict(r, names, int(user["id"]), receipts) for r in rows],
+            "items": [_entry_dict(r, names, int(user["id"]), receipts, allocs)
+                      for r in rows],
             "total": total, "limit": limit, "offset": offset,
         }
     except ApiError as exc:
@@ -933,6 +1030,59 @@ async def api_export(request: Request):
         )
     except ApiError as exc:
         return JSONResponse({"error": exc.message}, status_code=exc.status)
+
+
+@app.get("/api/statement")
+async def api_statement(request: Request):
+    try:
+        st = _get_store()
+        user, init_chat, start_param = _auth(request)
+        qp = request.query_params
+        chat_id = _chat_id(query=qp)
+        _check_chat(init_chat, start_param, chat_id)
+        _member_or_403(st, chat_id, int(user["id"]))
+        ym = statement_mod.normalize_ym(qp.get("ym"))
+        if ym == "":
+            raise ApiError(400, "Некорректный месяц")
+        fmt = str(qp.get("format") or "json").strip().lower()
+        if fmt not in ("json", "text", "txt", "csv"):
+            raise ApiError(400, "Формат выписки: json, text или csv")
+        cur = qp.get("currency")
+        if cur:
+            cur = cur.strip().upper()
+            if cur not in CURRENCIES:
+                raise ApiError(400, "Неподдерживаемая валюта")
+        rates = await _rates(st)
+        data = statement_mod.build_statement(
+            st, chat_id, int(user["id"]), rates, ym=ym, currency=cur)
+        if fmt == "json":
+            data["text"] = statement_mod.render_statement(data, html_mode=False)
+            data["html"] = statement_mod.render_statement(data, html_mode=True)
+            return data
+        if fmt in ("text", "txt"):
+            text = statement_mod.render_statement(data, html_mode=False)
+            fname = "statement-all.txt" if ym is None else f"statement-{ym}.txt"
+            return Response(
+                content=text,
+                media_type="text/plain; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        csv_bytes = statement_mod.statement_to_csv(data)
+        fname = "statement-all.csv" if ym is None else f"statement-{ym}.csv"
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+    except ApiError as exc:
+        return JSONResponse({"error": exc.message}, status_code=exc.status)
+    except RatesUnavailable:
+        return JSONResponse({"error": "rates unavailable"}, status_code=503)
+
+
+@app.post("/api/statement_send")
+async def api_statement_send(request: Request):
+    return await _api_action(request, "statement_send")
 
 
 @app.post("/api/action")

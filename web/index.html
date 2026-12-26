@@ -520,6 +520,13 @@
   .btn.sm { width: auto; padding: 8px 12px; font-size: 13px; border-radius: 11px; margin: 0; flex: none; }
   .btn.ghost.sm { background: var(--field); }
   .sheet-scroll { max-height: 88vh; max-height: 88dvh; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .card-actions { display: flex; align-items: center; gap: 12px; }
+  .statement-box {
+    margin-top: 12px; padding: 12px 13px; border-radius: 13px;
+    background: var(--field); font-size: 12.5px; line-height: 1.55;
+    white-space: pre-wrap; word-break: break-word; max-height: 48vh; max-height: 48dvh;
+    overflow-y: auto; -webkit-overflow-scrolling: touch; font-variant-numeric: tabular-nums;
+  }
   .sheet .field:first-child { margin-top: 12px; }
   .edit-cat .chip { font-size: 13px; padding: 7px 11px; }
   .sheet-actions { display: flex; gap: 8px; margin-top: 14px; }
@@ -728,6 +735,10 @@
         <div class="chips" id="settlePayerChips"></div>
       </div>
       <div class="field">
+        <span class="field-label">Кому отдаём долг</span>
+        <div class="chips" id="settleCreditorChips"></div>
+      </div>
+      <div class="field">
         <span class="field-label">Сумма</span>
         <div class="chips">
           <button type="button" class="chip active" id="settleFullBtn">Погасить полностью</button>
@@ -844,7 +855,10 @@
     <div class="card">
       <div class="card-head">
         <h2>История</h2>
-        <button type="button" class="link-btn" id="exportBtn">📤 CSV</button>
+        <div class="card-actions">
+          <button type="button" class="link-btn" id="statementBtn">📄 Выписка</button>
+          <button type="button" class="link-btn" id="exportBtn">📤 CSV</button>
+        </div>
       </div>
       <input class="input" type="text" id="histSearch" placeholder="Поиск по названию…" maxlength="80" autocomplete="off" enterkeyhint="search">
       <div class="chips" id="histFilterChips">
@@ -919,6 +933,21 @@
     <button type="button" class="btn primary" id="editSave">Сохранить</button>
     <button type="button" class="btn danger-ghost" id="editDelete">Удалить запись</button>
     <button type="button" class="btn ghost mt8" id="editCancel">Отмена</button>
+  </div>
+</div>
+
+<div id="statementBackdrop" class="sheet-backdrop" aria-hidden="true">
+  <div class="sheet sheet-scroll" role="dialog" aria-modal="true" aria-labelledby="statementTitle">
+    <div class="sheet-grip"></div>
+    <div class="sheet-title" id="statementTitle">📄 Выписка</div>
+    <div class="sheet-sub" id="statementSub">Кто что заплатил, кому и сколько должен</div>
+    <div class="chips" id="statementPeriodChips"></div>
+    <div class="statement-box" id="statementBody">…</div>
+    <div class="sheet-actions">
+      <button type="button" class="btn ghost" id="statementSendBtn">📤 В чат</button>
+      <button type="button" class="btn ghost" id="statementCsvBtn">⬇️ CSV</button>
+    </div>
+    <button type="button" class="btn primary mt8" id="statementCloseBtn">Закрыть</button>
   </div>
 </div>
 
@@ -1010,7 +1039,8 @@ function freshUI() {
   return {
     expCurrency: "USD", expPayer: null, expCategory: "auto", expNote: "",
     expSplit: "all", expParts: null, expShares: {},
-    settleDebtor: null, settlePayer: null, settleMode: "full", settleCurrency: "USD",
+    settleDebtor: null, settlePayer: null, settleCreditor: null, settleMode: "full", settleCurrency: "USD",
+    stmtYm: "", stmtSeq: 0,
     debtDebtor: null, debtCreditor: null, debtCurrency: "USD",
     linkWho: null, linkPayer: "",
     recCurrency: "",
@@ -1210,6 +1240,15 @@ function actionBtnsHTML(r) {
     `<button type="button" class="edit-btn" data-edit="${esc(r.id)}" aria-label="Изменить запись" title="Изменить">✏️</button>`;
   return edit + delBtnHTML(r.id);
 }
+function settleTargetText(r) {
+  if (!r || r.kind !== "settlement") return "";
+  const allocs = r.allocations || [];
+  if (r.creditor_name) return ` перед ${esc(r.creditor_name)}`;
+  if (allocs.length > 1) {
+    return ` (${allocs.map(a => `${esc(a.creditor_name)} — ${fmtBase(a.amount_base)}`).join(", ")})`;
+  }
+  return "";
+}
 function historyItemHTML(r) {
   const when = formatWhen(r.created_at);
   const note = r.note ? ` · 📝 ${esc(r.note)}` : "";
@@ -1219,7 +1258,7 @@ function historyItemHTML(r) {
       <div class="h-icon settle">💸</div>
       <div class="row-main">
         <div class="row-title">Долг закрыт${rec}</div>
-        <div class="row-sub">${esc(r.payer_name)} закрыл(а) долг ${esc(r.debtor_name)} · ${when}</div>
+        <div class="row-sub">${esc(r.payer_name)} закрыл(а) долг ${esc(r.debtor_name)}${settleTargetText(r)} · ${when}</div>
       </div>
       <div class="row-amt-wrap"><div class="row-amt">${fmtBase(r.amount_base)}</div></div>
       ${actionBtnsHTML(r)}
@@ -1401,6 +1440,7 @@ function showScreen(name) {
   if (name !== "main") closeSheet();
   closeOverlay("detailBackdrop");
   closeOverlay("editBackdrop");
+  closeOverlay("statementBackdrop");
   if (name !== "main") {
     UI.editing = null;
     UI.detail = null;
@@ -1808,6 +1848,7 @@ function render() {
   const debtors = S.members.filter(m => m.balance_base < 0);
   if (!UI.settleDebtor || !debtors.some(d => d.id === UI.settleDebtor)) {
     UI.settleDebtor = debtors.length ? debtors[0].id : null;
+    UI.settleCreditor = null;
   }
   $("debtorChips").innerHTML = debtors.length
     ? personChipsHTML(debtors.map(m => ({ id: m.id, label: m.name, badge: fmtBase(-m.balance_base) })), UI.settleDebtor)
@@ -1815,6 +1856,13 @@ function render() {
   $("settlePayerChips").innerHTML = personChipsHTML(
     S.members.map(m => ({ id: m.id, label: m.name, badge: m.id === S.viewer.id ? "ты" : "" })),
     UI.settlePayer);
+  const creditors = S.members.filter(m => m.id !== UI.settleDebtor && m.balance_base > 0);
+  if (UI.settleCreditor !== null && !creditors.some(c => c.id === UI.settleCreditor)) {
+    UI.settleCreditor = null;
+  }
+  $("settleCreditorChips").innerHTML =
+    `<button type="button" class="chip soft${UI.settleCreditor === null ? " active" : ""}" data-creditor="">🤝 Всем пропорционально</button>` +
+    creditors.map(c => `<button type="button" class="chip soft${UI.settleCreditor === c.id ? " active" : ""}" data-creditor="${c.id}">→ ${esc(c.name)} · ${fmtBase(c.balance_base)}</button>`).join("");
   $("settleFullBtn").classList.toggle("active", UI.settleMode === "full");
   $("settleCustomBtn").classList.toggle("active", UI.settleMode !== "full");
   $("settleCustomRow").hidden = UI.settleMode === "full";
@@ -1822,6 +1870,7 @@ function render() {
   if (sc.value !== UI.settleCurrency) sc.value = UI.settleCurrency;
   const hint = $("settleHint");
   const debtor = S.members.find(m => m.id === UI.settleDebtor);
+  const creditor = creditors.find(c => c.id === UI.settleCreditor) || null;
   $("settleSubmit").disabled = !debtor;
   $("remindBtn").disabled = debtors.length === 0;
   const rStyle = (S && S.reminder_style) || "default";
@@ -1839,6 +1888,12 @@ function render() {
     hint.innerHTML = `<span>✨</span><span>Все долги закрыты — выбери что-то из истории или добавь новую трату.</span>`;
   } else {
     let txt = `Долг <b>${esc(debtor.name)}</b>: ${fmtBase(-debtor.balance_base)}.`;
+    if (creditor) {
+      const limit = Math.min(-debtor.balance_base, creditor.balance_base);
+      txt += ` Отдаём только <b>${esc(creditor.name)}</b> (ему должны ${fmtBase(creditor.balance_base)}) — можно закрыть до ${fmtBase(limit)}.`;
+    } else {
+      txt += " Сумма разойдётся пропорционально всем кредиторам — или выбери одного человека выше.";
+    }
     if (UI.settlePayer !== debtor.id) {
       txt += " Оплата за другого — подарок: баланс плательщика не изменится.";
     }
@@ -1926,8 +1981,20 @@ bindChips("expCurrChips", id => {
 });
 bindChips("expPayerChips", id => { UI.expPayer = +id; haptic("select"); render(); });
 bindChips("dispCurrChips", id => { changeCurrency(id); });
-bindChips("debtorChips", id => { UI.settleDebtor = +id; haptic("select"); render(); });
+bindChips("debtorChips", id => {
+  UI.settleDebtor = +id;
+  UI.settleCreditor = null;
+  haptic("select");
+  render();
+});
 bindChips("settlePayerChips", id => { UI.settlePayer = +id; haptic("select"); render(); });
+$("settleCreditorChips").addEventListener("click", e => {
+  const b = e.target.closest("[data-creditor]");
+  if (!b) return;
+  UI.settleCreditor = b.dataset.creditor ? +b.dataset.creditor : null;
+  haptic("select");
+  render();
+});
 bindChips("debtDebtorChips", id => {
   UI.debtDebtor = +id;
   if (UI.debtCreditor === UI.debtDebtor) UI.debtCreditor = null;
@@ -2110,6 +2177,11 @@ function openDetail(r) {
   } else {
     addRow("Платил(а)", esc(r.payer_name));
     addRow("Должник", esc(r.debtor_name));
+    const allocs = r.allocations || [];
+    if (allocs.length) {
+      const who = allocs.map(a => `${esc(a.creditor_name)} — ${fmtBase(a.amount_base)}`).join(", ");
+      addRow(allocs.length === 1 ? "Кому" : "Распределение", who);
+    }
   }
   if (r.note) addRow("Комментарий", esc(r.note));
   addRow("Когда", formatWhen(r.created_at));
@@ -2393,6 +2465,103 @@ $("exportBtn").addEventListener("click", async () => {
   }
 });
 
+/* ------------------------------------------------------------ statement */
+function renderStatementPeriods(data) {
+  const months = (data && data.available_months) || [];
+  const items = [{ ym: "", label: "📅 Всё время" }];
+  months.slice(0, 8).forEach(m => items.push({ ym: m, label: monthLabel(m) }));
+  if (UI.stmtYm && !items.some(x => x.ym === UI.stmtYm)) {
+    items.push({ ym: UI.stmtYm, label: monthLabel(UI.stmtYm) });
+  }
+  $("statementPeriodChips").innerHTML = items.map(x =>
+    `<button type="button" class="chip soft${(UI.stmtYm || "") === x.ym ? " active" : ""}" data-stmt-ym="${esc(x.ym)}">${esc(x.label)}</button>`).join("");
+}
+async function loadStatement() {
+  if (!S || !S.is_member) return;
+  const seq = ++UI.stmtSeq;
+  const body = $("statementBody");
+  body.textContent = "Готовим выписку…";
+  try {
+    const params = new URLSearchParams({
+      chat_id: String(+CHAT_ID),
+      ym: UI.stmtYm || "all",
+    });
+    const res = await api("/api/statement?" + params.toString());
+    if (seq !== UI.stmtSeq) return;
+    body.textContent = res.text || "";
+    const label = (res.period && res.period.label) || "всё время";
+    $("statementSub").textContent = `Период: ${label} · валюта ${res.currency || cur()}`;
+    renderStatementPeriods(res);
+  } catch (e) {
+    if (seq !== UI.stmtSeq) return;
+    body.textContent = e.message;
+    toast(e.message, false);
+  }
+}
+$("statementBtn").addEventListener("click", () => {
+  UI.stmtYm = "";
+  renderStatementPeriods(null);
+  $("statementSub").textContent = "Кто что заплатил, кому и сколько должен";
+  openOverlay("statementBackdrop");
+  loadStatement();
+});
+$("statementPeriodChips").addEventListener("click", e => {
+  const b = e.target.closest("[data-stmt-ym]");
+  if (!b) return;
+  UI.stmtYm = b.dataset.stmtYm || "";
+  haptic("select");
+  loadStatement();
+});
+$("statementSendBtn").addEventListener("click", async () => {
+  const btn = $("statementSendBtn");
+  if (btn.disabled) return;
+  setBusy(btn, true);
+  try {
+    await api("/api/statement_send", "POST", {
+      chat_id: +CHAT_ID, ym: UI.stmtYm || "all",
+    });
+    toast("Выписка отправлена в чат 📄");
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    setBusy(btn, false);
+  }
+});
+$("statementCsvBtn").addEventListener("click", async () => {
+  const btn = $("statementCsvBtn");
+  if (btn.disabled) return;
+  setBusy(btn, true);
+  const oldLabel = btn.textContent;
+  btn.textContent = "Готовим…";
+  try {
+    const url = `/api/statement?chat_id=${encodeURIComponent(CHAT_ID)}&ym=${encodeURIComponent(UI.stmtYm || "all")}&format=csv`;
+    const res = await fetch(url, { headers: authHeaders(false) });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || ("Ошибка " + res.status));
+    }
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = `statement-${UI.stmtYm || "all"}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+    toast("CSV выписки скачивается ⬇️");
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    setBusy(btn, false);
+    btn.textContent = oldLabel;
+  }
+});
+$("statementCloseBtn").addEventListener("click", () => closeOverlay("statementBackdrop"));
+$("statementBackdrop").addEventListener("click", e => {
+  if (e.target === $("statementBackdrop")) closeOverlay("statementBackdrop");
+});
+
 /* ------------------------------------------------- reminders / settle all */
 async function sendReminder() {
   try {
@@ -2496,7 +2665,12 @@ $("retryBtn").addEventListener("click", () => {
   showScreen("loading");
   load().catch(e => showError(e.message));
 });
-document.addEventListener("keydown", e => { if (e.key === "Escape") closeSheet(); });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    closeSheet();
+    closeOverlay("statementBackdrop");
+  }
+});
 
 ["expTitle", "expAmount", "settleAmount", "debtTitle", "debtAmount"].forEach(id => {
   const el = $(id);
@@ -2656,6 +2830,7 @@ $("settleAmount").addEventListener("keydown", e => {
 $("settleSubmit").addEventListener("click", async () => {
   if (!UI.settleDebtor) { toast("Выбери, чей долг закрывать", false); return; }
   const body = { chat_id: +CHAT_ID, debtor_id: UI.settleDebtor, payer_id: UI.settlePayer, full: UI.settleMode === "full" };
+  if (UI.settleCreditor !== null) body.creditor_id = UI.settleCreditor;
   if (UI.settleMode !== "full") {
     const amount = parseAmount($("settleAmount").value);
     if (!amount) { toast("Укажи сумму", false); $("settleAmount").focus(); return; }

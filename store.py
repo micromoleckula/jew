@@ -727,15 +727,36 @@ class Store:
             i += 1
         return [(uid, cents) for uid, cents, _ in allocs if cents > 0]
 
-    def add_settlement(self, chat_id, payer, debtor, amount_base) -> int:
+    def add_settlement(self, chat_id, payer, debtor, amount_base,
+                       creditor=None) -> int:
         """Close `amount_base` of debtor's debt as a gift paid by `payer`:
-        debtor balance += amount, creditors' balances -= allocations."""
+        debtor balance += amount, creditors' balances -= allocations.
+
+        With `creditor` the repayment goes to that one member only (capped
+        by what they are owed); without it the amount is spread across all
+        creditors proportionally (legacy behaviour)."""
         balances = self.balances(chat_id)
         debt = -balances.get(debtor, 0)
         if debt <= 0:
             raise ValueError("У этого участника нет долга")
-        amount_base = min(int(amount_base), debt)
-        allocations = self.compute_allocations(balances, amount_base)
+        if creditor is not None:
+            creditor = int(creditor)
+            if creditor == int(debtor):
+                raise ValueError("Должник не может платить долг самому себе")
+            if not self.get_member(chat_id, creditor):
+                raise ValueError("Участник не найден в банке")
+            credit = balances.get(creditor, 0)
+            if credit <= 0:
+                raise ValueError("Этому участнику ничего не должны")
+            amount_base = min(int(amount_base), debt, credit)
+            if amount_base <= 0:
+                raise ValueError("Сумма должна быть больше нуля")
+            allocations = [(creditor, amount_base)]
+        else:
+            amount_base = min(int(amount_base), debt)
+            if amount_base <= 0:
+                raise ValueError("Сумма должна быть больше нуля")
+            allocations = self.compute_allocations(balances, amount_base)
         with self._lock:
             if self._is_pg:
                 cur = self._exec(
@@ -936,6 +957,55 @@ class Store:
                 result[debtor] = result.get(debtor, 0) - int(s["total"])
         return result
 
+    def shares_map(self, chat_id: int, expense_ids=None) -> dict:
+        """{expense_id: [(debtor, cents), ...]} for active share rows."""
+        wanted = None
+        if expense_ids is not None:
+            wanted = {int(x) for x in expense_ids}
+            if not wanted:
+                return {}
+        with self._lock:
+            rows = self._exec(
+                "SELECT expense_id, debtor, cents FROM shares WHERE chat_id=?",
+                (chat_id,),
+            ).fetchall()
+        out: dict[int, list[tuple[int, int]]] = {}
+        for r in rows:
+            eid = int(r["expense_id"])
+            if wanted is not None and eid not in wanted:
+                continue
+            cents = int(r["cents"] or 0)
+            if cents > 0:
+                out.setdefault(eid, []).append((int(r["debtor"]), cents))
+        return out
+
+    def settlement_allocations_map(self, chat_id: int, expense_ids=None) -> dict:
+        """{expense_id: [(creditor, cents), ...]} for settlements."""
+        wanted = None
+        if expense_ids is not None:
+            wanted = {int(x) for x in expense_ids}
+            if not wanted:
+                return {}
+        with self._lock:
+            rows = self._exec(
+                "SELECT expense_id, creditor, cents FROM settlement_allocations "
+                "WHERE chat_id=? ORDER BY expense_id, creditor",
+                (chat_id,),
+            ).fetchall()
+        out: dict[int, list[tuple[int, int]]] = {}
+        for r in rows:
+            eid = int(r["expense_id"])
+            if wanted is not None and eid not in wanted:
+                continue
+            cents = int(r["cents"] or 0)
+            if cents > 0:
+                out.setdefault(eid, []).append((int(r["creditor"]), cents))
+        return out
+
+    def settlement_allocations(self, chat_id: int, expense_id: int):
+        return self.settlement_allocations_map(chat_id, [expense_id]).get(
+            int(expense_id), [])
+
     def total_expenses_base(self, chat_id: int) -> int:
         with self._lock:
             row = self._exec(
@@ -1033,6 +1103,26 @@ class Store:
                 d["deleted_at"] = _epoch(d.get("deleted_at"))
             out.append(d)
         return out
+
+    def entries_for_period(self, chat_id: int, ym=None):
+        """Active entries oldest first (for statements/reports)."""
+        rows = self._filtered_rows(chat_id, None, None, ym)
+        rows.sort(key=lambda r: (int(r.get("created_at") or 0), int(r.get("id") or 0)))
+        return rows
+
+    def available_months(self, chat_id: int):
+        """Distinct months with active entries, newest first (YYYY-MM)."""
+        with self._lock:
+            rows = self._exec(
+                "SELECT created_at FROM expenses WHERE chat_id=? AND deleted_at IS NULL",
+                (chat_id,),
+            ).fetchall()
+        months = set()
+        for r in rows:
+            ts = _epoch(r["created_at"])
+            if ts:
+                months.add(datetime.fromtimestamp(ts).strftime("%Y-%m"))
+        return sorted(months, reverse=True)
 
     def history_filtered(self, chat_id: int, kind=None, member_id=None, ym=None,
                          q=None, limit: int = 20, offset: int = 0):

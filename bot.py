@@ -49,6 +49,7 @@ from money import (
     to_base_cents,
 )
 import extras
+import statement as statement_mod
 from store import BankFullError, Store, simplify_debts
 
 logging.basicConfig(
@@ -212,11 +213,14 @@ def menu_keyboard(is_member: bool, currency: str, chat_id=None):
             InlineKeyboardButton("🔁 Регулярные", callback_data="rec:list"),
         ])
         rows.append([
-            InlineKeyboardButton("🔔 Напомнить", callback_data="remind"),
+            InlineKeyboardButton("📄 Выписка", callback_data="view:statement"),
             InlineKeyboardButton("🎭 Стиль", callback_data="view:remind_style"),
         ])
         rows.append([
+            InlineKeyboardButton("🔔 Напомнить", callback_data="remind"),
             InlineKeyboardButton(f"🌍 Валюта: {currency}", callback_data="view:currency"),
+        ])
+        rows.append([
             InlineKeyboardButton("📖 Инструкция", callback_data="view:instruction"),
         ])
     else:
@@ -319,6 +323,20 @@ def _entry_kind_text(r, names: dict) -> str:
     return f"трата «{r['title']}»"
 
 
+def _settlement_target_html(st: Store, chat_id: int, entry_id: int, names: dict,
+                            currency: str, rates: dict) -> str:
+    """Sentence fragment naming the creditor(s) of a settlement."""
+    allocs = st.settlement_allocations(chat_id, entry_id)
+    if len(allocs) == 1:
+        return f" перед <b>{esc(name_of(names, allocs[0][0]))}</b>"
+    if allocs:
+        parts = ", ".join(
+            f"{esc(name_of(names, uid))} — {fmt_in(cents, currency, rates)}"
+            for uid, cents in allocs)
+        return f" <i>(кредиторы: {parts})</i>"
+    return ""
+
+
 def _hist_cb(kind, offset: int) -> str:
     return f"hist:{kind}:{offset}" if kind else f"view:history:{offset}"
 
@@ -345,9 +363,12 @@ def render_history(st: Store, chat_id: int, viewer_id: int, offset: int, rates: 
         when = datetime.fromtimestamp(r["created_at"]).strftime("%d.%m %H:%M")
         base_usd = fmt_in(r["amount_base"], "USD", rates)
         if r["kind"] == "settlement":
+            target = _settlement_target_html(
+                st, chat_id, r["id"], names, currency, rates)
             lines.append(
                 f"💸 <b>{esc(name_of(names, r['payer']))}</b> закрыл(а) долг "
-                f"<b>{esc(name_of(names, r['debtor']))}</b>: {base_usd} · {when}"
+                f"<b>{esc(name_of(names, r['debtor']))}</b>{target}: "
+                f"{base_usd} · {when}"
             )
         elif r["kind"] == "debt":
             original = format_money(r["amount_minor"], r["currency"])
@@ -530,6 +551,74 @@ def render_stats(st: Store, chat_id: int, viewer_id: int, rates: dict):
     return "\n".join(lines), kb
 
 
+def render_statement_screen(st: Store, chat_id: int, viewer_id: int, rates: dict,
+                            ym_raw="all"):
+    ym = statement_mod.normalize_ym(ym_raw)
+    if ym == "":
+        ym = None
+    report = statement_mod.build_statement(
+        st, chat_id, viewer_id, rates, ym=ym)
+    preview = statement_mod.truncate_for_preview(
+        statement_mod.render_statement(report, html_mode=True), 3000)
+    slug = "all" if ym is None else ym
+    now = datetime.now()
+    cur_ym = f"{now.year:04d}-{now.month:02d}"
+
+    def label_for(code, base):
+        mark = "✅ " if ym == code else ""
+        return f"{mark}{base}"
+
+    rows = [[
+        InlineKeyboardButton(label_for(None, "📅 Всё время"),
+                             callback_data="stmt:view:all"),
+        InlineKeyboardButton(label_for(cur_ym, "📅 Этот месяц"),
+                             callback_data=f"stmt:view:{cur_ym}"),
+    ]]
+    months = [m for m in (report.get("available_months") or [])
+              if m != cur_ym]
+    if ym is not None and ym != cur_ym:
+        if ym in months:
+            months.remove(ym)
+        months.insert(0, ym)
+    row = []
+    for m in months[:4]:
+        title = statement_mod.period_label(m)
+        title = title[:1].upper() + title[1:]
+        row.append(InlineKeyboardButton(
+            label_for(m, title), callback_data=f"stmt:view:{m}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        InlineKeyboardButton("📤 В чат", callback_data=f"stmt:send:{slug}"),
+        InlineKeyboardButton("⬇️ CSV", callback_data=f"stmt:csv:{slug}"),
+    ])
+    rows.append([InlineKeyboardButton("↩️ Меню", callback_data="menu")])
+    return preview, InlineKeyboardMarkup(rows)
+
+
+async def _send_statement_text(ctx, chat_id: int, text: str, slug: str,
+                               bank_title: str, period_label: str):
+    bot = ctx.application.bot
+    if len(text) <= 4000:
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode=None)
+        return
+    await bot.send_message(
+        chat_id=chat_id, parse_mode="HTML",
+        text=(f"📄 <b>Выписка · {esc(bank_title)}</b>\n"
+              f"<i>{esc(period_label)}</i>\n\n"
+              "Полная выписка во вложении 👇"))
+    from telegram import InputFile
+    buf = io.BytesIO(text.encode("utf-8"))
+    buf.name = f"statement-{slug}.txt"
+    await bot.send_document(
+        chat_id=chat_id,
+        document=InputFile(buf, filename=f"statement-{slug}.txt"),
+        caption="📄 Выписка по банку")
+
+
 def render_templates(st: Store, chat_id: int, viewer_id: int, rates: dict):
     rows = st.list_templates(chat_id, viewer_id)
     currency = viewer_currency(st, chat_id, viewer_id)
@@ -704,6 +793,14 @@ def render_entry_manage(st: Store, chat_id: int, viewer_id: int, entry_id: int,
             f"👤 Платил(а): {esc(name_of(names, r['payer']))}",
             f"🧑 Должник: {esc(name_of(names, r['debtor']))}",
         ]
+        allocs = st.settlement_allocations(chat_id, entry_id)
+        if len(allocs) == 1:
+            lines.append(f"🎯 Кому: {esc(name_of(names, allocs[0][0]))}")
+        elif allocs:
+            parts = ", ".join(
+                f"{esc(name_of(names, uid))} — {fmt_in(cents, currency, rates)}"
+                for uid, cents in allocs)
+            lines.append(f"🎯 Кому (распределение): {parts}")
     if r.get("note"):
         lines.append(f"📝 {esc(r['note'])}")
     if st.get_receipt(chat_id, entry_id):
@@ -917,8 +1014,9 @@ INSTRUCTION_TEXT = (
     "кто кому переводит одной суммой.\n\n"
     "<b>5. Оплатить долг 💸</b>\n"
     "Можно погасить свой долг или закрыть долг другого человека (полностью или частично). "
-    "Чужой долг списывается как подарок — баланс плательщика не меняется. "
-    "Кнопка «🧹 Закрыть все долги» в балансах гасит все долги разом.\n\n"
+    "На экране суммы выбери, <b>кому именно</b> отдаём долг: одному из кредиторов или "
+    "всем пропорционально. Чужой долг списывается как подарок — баланс плательщика "
+    "не меняется. Кнопка «🧹 Закрыть все долги» в балансах гасит все долги разом.\n\n"
     "<b>📌 Повесить долг на участника</b>\n"
     "Кнопка «📌 Повесить долг»: выбери, кто должен и кому, и сумму — сумма ляжет "
     "только на выбранного человека, остальных это не коснётся.\n\n"
@@ -929,12 +1027,14 @@ INSTRUCTION_TEXT = (
     "🧾 История — последние траты и оплаты с фильтром «Все / Траты / Долги / Закрытия». "
     "Любую свою запись можно изменить («✏️ Изменить»: название, сумма, категория, участник, "
     "заметка, чек) или удалить («🗑 Удалить»); после удаления 24 часа доступна «♻️ Корзина». "
-    "«📤 CSV» пришлёт историю файлом, «📊 Итоги» покажет траты месяца по категориям. "
+    "«📤 CSV» пришлёт историю файлом, «📄 Выписка» (команда /statement) — подробный отчёт: "
+    "кто что заплатил, доли, личные долги, кто кому платит и закрытия долгов за период "
+    "(можно отправить в чат или скачать CSV), «📊 Итоги» покажет траты месяца по категориям. "
     "🔔 Напомнить — напоминание должникам в чат; «🎭 Стиль» переключает обычный тон, "
     "«Рофлан-едишн» (маты и коллекторский вайб) и «Сопрано-едишн» (семья, дон и "
     "разговор по-семейному). "
     "⚡ Шаблоны — быстрые траты в один тап. 👥 Участники — состав и кнопка выхода "
-    "(выйти можно только при нулевом балансе). Команды: /balance, /stats, /join, /help.\n\n"
+    "(выйти можно только при нулевом балансе). Команды: /balance, /stats, /statement, /join, /help.\n\n"
     "⚙️ Если бот не видит твой ответ на запрос суммы — отвечай <b>реплаем</b> на сообщение бота "
     "или отключи прайваси у @BotFather (/setprivacy → Disable)."
 )
@@ -1020,6 +1120,8 @@ async def show_panel(ctx, chat_id: int, viewer_id: int, screen="main", offset=0)
         text, kb = render_instruction()
     elif screen == "stats":
         text, kb = render_stats(st, chat_id, viewer_id, rates)
+    elif screen == "statement":
+        text, kb = render_statement_screen(st, chat_id, viewer_id, rates)
     else:
         text, kb = render_main(st, chat_id, viewer_id, rates)
     bot = ctx.application.bot
@@ -1364,36 +1466,91 @@ def render_settle_payers(st: Store, chat_id: int, draft: dict):
     return text, InlineKeyboardMarkup(rows)
 
 
+def _settle_limits(st: Store, chat_id: int, draft: dict):
+    """(debt, creditor or None, spendable limit) for a settlement draft."""
+    balances = st.balances(chat_id)
+    debtor = draft.get("debtor")
+    debt = max(0, -int(balances.get(int(debtor), 0))) if debtor is not None else 0
+    raw = draft.get("creditor")
+    if raw is None:
+        return debt, None, debt
+    try:
+        creditor = int(raw)
+    except Exception:
+        return debt, None, debt
+    if (creditor == debtor or balances.get(creditor, 0) <= 0
+            or not st.get_member(chat_id, creditor)):
+        return debt, None, debt
+    return debt, creditor, min(debt, int(balances.get(creditor, 0)))
+
+
 def render_settle_amount(st: Store, chat_id: int, viewer_id: int, draft: dict, rates: dict):
     currency = viewer_currency(st, chat_id, viewer_id)
     names = name_map(st, chat_id)
-    debt = -st.balances(chat_id).get(draft["debtor"], 0)
-    text = (
-        "💸 <b>Оплатить долг</b>\n\n"
+    balances = st.balances(chat_id)
+    debt, creditor, limit = _settle_limits(st, chat_id, draft)
+    lines = [
+        "💸 <b>Оплатить долг</b>",
+        "",
         f"Долг <b>{esc(name_of(names, draft['debtor']))}</b>: "
-        f"<b>{fmt_in(max(debt, 0), currency, rates)}</b>\n"
-        f"Платит <b>{esc(name_of(names, draft['payer']))}</b>"
-    )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            f"✅ Погасить полностью ({fmt_in(max(debt, 0), currency, rates)})",
-            callback_data="set:full")],
-        [InlineKeyboardButton("✏️ Другая сумма…", callback_data="set:custom")],
-        [InlineKeyboardButton("↩️ Меню", callback_data="menu")],
-    ])
-    return text, kb
+        f"<b>{fmt_in(debt, currency, rates)}</b>",
+        f"Платит <b>{esc(name_of(names, draft.get('payer')))}</b>",
+    ]
+    if creditor is not None:
+        lines.append(
+            f"Кому: <b>{esc(name_of(names, creditor))}</b> "
+            f"(ему должны {fmt_in(balances.get(creditor, 0), currency, rates)})")
+        lines.append(f"Можно отдать до <b>{fmt_in(limit, currency, rates)}</b>")
+    else:
+        lines.append("Кому: <b>всем кредиторам пропорционально</b>")
+        lines.append("<i>Можно выбрать одного человека — тогда долг уйдёт только ему.</i>")
+
+    rows = []
+    all_btn = ("✅ " if creditor is None else "") + "🤝 Всем пропорционально"
+    rows.append([InlineKeyboardButton(all_btn, callback_data="set:creditor:all")])
+    creditor_row = []
+    members = st.list_members(chat_id)
+    for m in members:
+        uid = int(m["user_id"])
+        if uid == int(draft["debtor"]):
+            continue
+        owed = int(balances.get(uid, 0))
+        if owed <= 0:
+            continue
+        mark = " ✅" if uid == creditor else ""
+        creditor_row.append(InlineKeyboardButton(
+            f"→ {short(member_label(m), 12)} ({fmt_in(owed, currency, rates)}){mark}",
+            callback_data=f"set:creditor:{uid}"))
+        if len(creditor_row) == 2:
+            rows.append(creditor_row)
+            creditor_row = []
+    if creditor_row:
+        rows.append(creditor_row)
+    rows.append([InlineKeyboardButton(
+        f"✅ Погасить полностью ({fmt_in(limit, currency, rates)})",
+        callback_data="set:full")])
+    rows.append([InlineKeyboardButton("✏️ Другая сумма…", callback_data="set:custom")])
+    rows.append([InlineKeyboardButton("↩️ Меню", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
 def render_settle_confirm(st: Store, chat_id: int, viewer_id: int, draft: dict, rates: dict):
     currency = viewer_currency(st, chat_id, viewer_id)
     names = name_map(st, chat_id)
-    text = (
-        "💸 <b>Подтвердить оплату долга</b>\n\n"
+    _, creditor, _ = _settle_limits(st, chat_id, draft)
+    lines = [
+        "💸 <b>Подтвердить оплату долга</b>",
+        "",
         f"{esc(name_of(names, draft['payer']))} закрывает долг "
         f"{esc(name_of(names, draft['debtor']))} на "
-        f"<b>{fmt_in(draft['amount_base'], currency, rates)}</b>\n\n"
-        "Долг спишется, кредиторам вернутся их суммы."
-    )
+        f"<b>{fmt_in(draft['amount_base'], currency, rates)}</b>",
+    ]
+    if creditor is not None:
+        lines.append(f"Получатель: <b>{esc(name_of(names, creditor))}</b>")
+    else:
+        lines.append("Распределение: <b>всем кредиторам пропорционально</b>")
+    lines += ["", "Долг спишется, кредиторам вернутся их суммы."]
+    text = "\n".join(lines)
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Подтвердить", callback_data="set:confirm"),
         InlineKeyboardButton("❌ Отмена", callback_data="set:cancel"),
@@ -1525,6 +1682,12 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     store(ctx).ensure_bank(chat.id, chat.title)
     await show_panel(ctx, chat.id, update.effective_user.id, "stats")
+
+
+async def cmd_statement(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    store(ctx).ensure_bank(chat.id, chat.title)
+    await show_panel(ctx, chat.id, update.effective_user.id, "statement")
 
 
 async def cmd_join(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1836,14 +1999,27 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except RatesUnavailable:
             await message.reply_text("⚠️ Курсы валют временно недоступны, попробуй чуть позже.")
             return
-        debt = -st.balances(chat.id).get(draft.get("debtor"), 0)
+        debt, creditor, limit = _settle_limits(st, chat.id, draft)
         if debt <= 0:
             await message.reply_text("У этого участника больше нет долга.")
             clear_state(st, chat.id, user.id)
             return
-        if amount_base > debt:
+        if creditor is None and draft.get("creditor") is not None:
             await message.reply_text(
-                f"⚠️ Это больше долга ({fmt_in(debt, default_currency, rates)}). "
+                "⚠️ Выбранному получателю уже ничего не должны — начни оплату заново.")
+            clear_state(st, chat.id, user.id)
+            return
+        if amount_base > limit:
+            names = name_map(st, chat.id)
+            if amount_base > debt:
+                why = f"это больше долга ({fmt_in(debt, default_currency, rates)})"
+            elif creditor is not None:
+                why = (f"этому получателю можно отдать не больше "
+                       f"{fmt_in(limit, default_currency, rates)}")
+            else:
+                why = f"это больше долга ({fmt_in(debt, default_currency, rates)})"
+            await message.reply_text(
+                f"⚠️ Сумма слишком большая: {why}. "
                 "Напиши сумму меньше или нажми «Погасить полностью».")
             return
         draft = dict(draft)
@@ -2079,6 +2255,8 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             text, kb = render_instruction()
         elif screen == "stats":
             text, kb = render_stats(st, chat_id, user_id, rates)
+        elif screen == "statement":
+            text, kb = render_statement_screen(st, chat_id, user_id, rates)
         elif screen == "remind_style":
             text, kb = render_reminder_style(st, chat_id, user_id)
         else:
@@ -2788,6 +2966,55 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await query.answer("✅ Добавлено")
             return
 
+    if data.startswith("stmt:"):
+        parts = data.split(":", 2)
+        action = parts[1] if len(parts) > 1 else "view"
+        arg = parts[2] if len(parts) > 2 else "all"
+        ym = statement_mod.normalize_ym(arg)
+        if ym == "":
+            await alert("Некорректный месяц.")
+            return
+        slug = "all" if ym is None else ym
+        if action == "view":
+            text, kb = render_statement_screen(
+                st, chat_id, user_id, rates, arg)
+            await edit_message(query, text, kb)
+            await query.answer()
+            return
+        if action == "send":
+            try:
+                report = statement_mod.build_statement(
+                    st, chat_id, user_id, rates, ym=ym)
+                body_text = statement_mod.render_statement(
+                    report, html_mode=False)
+                await _send_statement_text(
+                    ctx, chat_id, body_text, slug, report["bank_title"],
+                    report["period"]["label"])
+                await query.answer("📄 Выписка отправлена в чат")
+            except Exception:
+                log.exception("statement send failed")
+                await alert("Не получилось отправить выписку.")
+            return
+        if action == "csv":
+            try:
+                report = statement_mod.build_statement(
+                    st, chat_id, user_id, rates, ym=ym)
+                csv_bytes = statement_mod.statement_to_csv(report)
+                from telegram import InputFile
+                buf = io.BytesIO(csv_bytes)
+                buf.name = f"statement-{slug}.csv"
+                await ctx.application.bot.send_document(
+                    chat_id=chat_id,
+                    document=InputFile(buf, filename=f"statement-{slug}.csv"),
+                    caption="📄 Выписка (CSV)")
+                await query.answer("⬇️ CSV выписки отправлен в чат")
+            except Exception:
+                log.exception("statement csv failed")
+                await alert("Не получилось отправить CSV выписки.")
+            return
+        await alert("Неизвестное действие выписки.")
+        return
+
     if data == "settle":
         text, kb = render_settle_debtors(st, chat_id, user_id, rates)
         await edit_message(query, text, kb)
@@ -2800,6 +3027,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         rest = data[4:]
         if rest.startswith("debtor:"):
             draft["debtor"] = int(rest.split(":", 1)[1])
+            draft.pop("creditor", None)
             draft.setdefault("payer", user_id)
             set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
             text, kb = render_settle_payers(st, chat_id, draft)
@@ -2813,12 +3041,45 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await edit_message(query, text, kb)
             await query.answer()
             return
+        if rest.startswith("creditor:"):
+            raw_creditor = rest.split(":", 1)[1]
+            if raw_creditor == "all":
+                draft.pop("creditor", None)
+            else:
+                try:
+                    creditor_id = int(raw_creditor)
+                except ValueError:
+                    await alert("Некорректный получатель.")
+                    return
+                balances = st.balances(chat_id)
+                if creditor_id == draft.get("debtor"):
+                    await alert("Должник не может платить сам себе.")
+                    return
+                if balances.get(creditor_id, 0) <= 0:
+                    await alert("Этому участнику ничего не должны.")
+                    return
+                draft["creditor"] = creditor_id
+            set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
+            text, kb = render_settle_amount(st, chat_id, user_id, draft, rates)
+            await edit_message(query, text, kb)
+            await query.answer("Получатель выбран")
+            return
         if rest == "full":
-            debt = -st.balances(chat_id).get(draft.get("debtor"), 0)
+            debt, creditor, limit = _settle_limits(st, chat_id, draft)
             if debt <= 0:
                 await alert("Долга уже нет.")
                 return
-            draft["amount_base"] = debt
+            if draft.get("creditor") is not None and creditor is None:
+                draft.pop("creditor", None)
+                set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
+                text, kb = render_settle_amount(st, chat_id, user_id, draft, rates)
+                await edit_message(query, text, kb)
+                await query.answer("Этому получателю уже ничего не должны — выбери другого.", show_alert=True)
+                return
+            if limit <= 0:
+                await alert("Этому получателю уже ничего не должны.")
+                return
+            draft["amount_base"] = limit
             set_state(st, chat_id, user_id, {"step": "settle_draft", "draft": draft})
             text, kb = render_settle_confirm(st, chat_id, user_id, draft, rates)
             await edit_message(query, text, kb)
@@ -2848,18 +3109,22 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if not amount or not draft.get("debtor") or not draft.get("payer"):
                 await alert("Оплата устарела, начни заново.")
                 return
+            creditor = draft.get("creditor")
             try:
-                st.add_settlement(chat_id, draft["payer"], draft["debtor"], int(amount))
+                st.add_settlement(chat_id, draft["payer"], draft["debtor"],
+                                  int(amount), creditor=creditor)
             except ValueError as exc:
                 await alert(str(exc))
                 return
             clear_state(st, chat_id, user_id)
             names = name_map(st, chat_id)
             currency = viewer_currency(st, chat_id, user_id)
+            target = (f" перед {esc(name_of(names, creditor))}"
+                      if creditor is not None else "")
             text = (
                 "✅ <b>Долг закрыт</b>\n\n"
                 f"{esc(name_of(names, draft['payer']))} закрыл(а) долг "
-                f"{esc(name_of(names, draft['debtor']))} на "
+                f"{esc(name_of(names, draft['debtor']))}{target} на "
                 f"{fmt_in(int(amount), currency, rates)}.\n"
                 f"Баланс {esc(name_of(names, draft['debtor']))}: "
                 f"{fmt_signed_in(st.balances(chat_id).get(draft['debtor'], 0), currency, rates)}"
@@ -3039,6 +3304,7 @@ async def post_init(app: Application):
         BotCommand("add", "Добавить трату: /add Продукты 120 GEL"),
         BotCommand("balance", "Балансы участников"),
         BotCommand("stats", "Итоги месяца"),
+        BotCommand("statement", "Выписка: кто что платил и кто кому платит"),
         BotCommand("join", "Вступить в общий банк"),
         BotCommand("help", "Как пользоваться"),
     ])
@@ -3083,6 +3349,7 @@ def build_application(app_store: Store) -> Application:
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler("balance", cmd_balance))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("statement", cmd_statement))
     app.add_handler(CommandHandler("join", cmd_join))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(on_callback))
