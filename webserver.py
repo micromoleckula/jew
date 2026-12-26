@@ -19,7 +19,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from money import CURRENCIES, RatesUnavailable, fetch_rates, parse_to_minor, to_base_cents
-from store import BankFullError, Store, simplify_debts
+from store import BankFullError, Store
 
 INDEX_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "index.html")
 MAX_BODY = 64 * 1024
@@ -226,14 +226,6 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
                 self._json(200, base)
                 return
             balances = st.balances(chat_id)
-            shared_balances = st.shared_balances(chat_id)
-            personal_map = st.personal_debts_map(chat_id)
-            personal_balances = {m["user_id"]: 0 for m in members}
-            for (debtor_id, creditor_id), cents in personal_map.items():
-                personal_balances[debtor_id] = (
-                    personal_balances.get(debtor_id, 0) - cents)
-                personal_balances[creditor_id] = (
-                    personal_balances.get(creditor_id, 0) + cents)
 
             def label(m):
                 return m.get("username") and "@" + m["username"] or m.get("display_name") or str(m["user_id"])
@@ -245,8 +237,6 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
                     "id": m["user_id"],
                     "name": names[m["user_id"]],
                     "balance_base": balances.get(m["user_id"], 0),
-                    "shared_balance_base": shared_balances.get(m["user_id"], 0),
-                    "personal_balance_base": personal_balances.get(m["user_id"], 0),
                     "link_payer": m.get("link_payer"),
                 })
             history = []
@@ -265,14 +255,12 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
                     "created_at": r["created_at"],
                 })
             transfers = [
-                {"from_id": d, "from_name": names.get(d, str(d)),
-                 "to_id": c, "to_name": names.get(c, str(c)), "amount_base": v}
-                for d, c, v in simplify_debts(shared_balances)
-            ]
-            personal_debts = [
-                {"from_id": d, "from_name": names.get(d, str(d)),
-                 "to_id": c, "to_name": names.get(c, str(c)), "amount_base": v}
-                for d, c, v in st.personal_debts(chat_id)
+                {"from_id": t["from_id"],
+                 "from_name": names.get(t["from_id"], str(t["from_id"])),
+                 "to_id": t["to_id"],
+                 "to_name": names.get(t["to_id"], str(t["to_id"])),
+                 "amount_base": t["amount_base"]}
+                for t in st.combined_transfers(chat_id)
             ]
             base.update({
                 "viewer": {"id": user_id, "currency": member.get("currency") or "USD",
@@ -280,7 +268,6 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
                 "members": member_rows,
                 "total_base": st.total_expenses_base(chat_id),
                 "transfers": transfers,
-                "personal_debts": personal_debts,
                 "history": history,
             })
             self._json(200, base)
@@ -356,11 +343,27 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
                 raise ApiError(400, "Выбери, чей долг и кто платит")
             if not st.get_member(chat_id, debtor_id) or not st.get_member(chat_id, payer_id):
                 raise ApiError(400, "Участник не найден в банке")
-            scope = str(body.get("scope") or "shared").strip().lower()
-            if scope not in ("shared", "personal"):
+            scope = str(body.get("scope") or "combined").strip().lower()
+            if scope not in ("combined", "shared", "personal"):
                 raise ApiError(400, "Неизвестный тип долга")
             creditor_id = None
-            if scope == "personal":
+            if scope == "combined":
+                if body.get("creditor_id") is not None:
+                    try:
+                        creditor_id = int(body.get("creditor_id"))
+                    except Exception:
+                        raise ApiError(400, "Некорректный получатель платежа")
+                    if creditor_id == debtor_id:
+                        raise ApiError(400, "Должник не может платить долг самому себе")
+                    if not st.get_member(chat_id, creditor_id):
+                        raise ApiError(400, "Получатель не найден в банке")
+                outgoing = st.outgoing_transfers(chat_id, debtor_id)
+                if creditor_id is not None:
+                    outgoing = [t for t in outgoing if t["to_id"] == creditor_id]
+                if not outgoing:
+                    raise ApiError(400, "Этому участнику ничего не должны")
+                limit_base = sum(int(t["amount_base"]) for t in outgoing)
+            elif scope == "personal":
                 if body.get("creditor_id") is None:
                     raise ApiError(400, "Выбери, кому отдаём личный долг")
                 try:
@@ -406,8 +409,12 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
                 if amount_base > limit_base:
                     raise ApiError(400, "Сумма больше долга")
             try:
-                st.add_settlement(chat_id, payer_id, debtor_id, amount_base,
-                                  creditor=creditor_id, scope=scope)
+                if scope == "combined":
+                    st.close_combined(chat_id, payer_id, debtor_id, amount_base,
+                                      creditor=creditor_id)
+                else:
+                    st.add_settlement(chat_id, payer_id, debtor_id, amount_base,
+                                      creditor=creditor_id, scope=scope)
             except ValueError as exc:
                 raise ApiError(400, str(exc))
             self._json(200, {"ok": True, "amount_base": amount_base,

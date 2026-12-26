@@ -619,19 +619,10 @@
 
   <div class="card" id="transfersCard" hidden>
     <div class="card-head">
-      <h2>По общим тратам</h2>
+      <h2>Кто кому переводит</h2>
       <span class="badge">минимум переводов</span>
     </div>
     <div id="transfersList"></div>
-  </div>
-
-  <div class="card" id="personalDebtsCard" hidden>
-    <div class="card-head">
-      <h2>Личные долги</h2>
-      <span class="badge">📌 адресно</span>
-    </div>
-    <div id="personalDebtsList"></div>
-    <div class="hint" style="margin-top:8px">Личные долги не смешиваются с общими тратами и не перекидываются на других участников.</div>
   </div>
 
     <div class="card">
@@ -736,13 +727,6 @@
         <span class="badge">💸</span>
       </div>
       <div class="field">
-        <span class="field-label">Что закрываем</span>
-        <div class="chips" id="settleScopeChips">
-          <button type="button" class="chip soft active" data-settle-scope="shared">🏦 Общие траты</button>
-          <button type="button" class="chip soft" data-settle-scope="personal">📌 Личные долги</button>
-        </div>
-      </div>
-      <div class="field">
         <span class="field-label">Чей долг закрываем</span>
         <div class="chips" id="debtorChips"></div>
       </div>
@@ -794,7 +778,7 @@
         <h2>Повесить долг</h2>
         <span class="badge">📌 на участника</span>
       </div>
-      <p class="card-text">Личный долг в обход общего деления: сумма ляжет только на выбранного человека — остальных это не коснётся.</p>
+      <p class="card-text">Долг на одного участника: сумма ляжет только на выбранного человека — остальных это не коснётся.</p>
       <div class="field">
         <span class="field-label">Кто должен</span>
         <div class="chips" id="debtDebtorChips"></div>
@@ -1055,7 +1039,7 @@ function freshUI() {
   return {
     expCurrency: "USD", expPayer: null, expCategory: "auto", expNote: "",
     expSplit: "all", expParts: null, expShares: {},
-    settleScope: "shared", settleDebtor: null, settlePayer: null, settleCreditor: null, settleMode: "full", settleCurrency: "USD",
+    settleDebtor: null, settlePayer: null, settleCreditor: null, settleMode: "full", settleCurrency: "USD",
     stmtYm: "", stmtSeq: 0,
     debtDebtor: null, debtCreditor: null, debtCurrency: "USD",
     linkWho: null, linkPayer: "",
@@ -1767,11 +1751,11 @@ function updateDebtHint() {
   const existing = debtor.balance_base || 0;
   const after = existing - base;
   const priorNote = existing !== 0
-    ? ` Итоговый баланс <b>${esc(debtor.name)}</b>: ${fmtSigned(existing)} → ${fmtSigned(after)} (личные долги учитываются отдельно).`
+    ? ` Итоговый баланс <b>${esc(debtor.name)}</b>: ${fmtSigned(existing)} → ${fmtSigned(after)}.`
     : "";
   el.innerHTML = `<span>📌</span><span><b>${esc(debtor.name)}</b> должен(на) <b>${esc(creditor.name)}</b> ${fmtMinor(minor, UI.debtCurrency)}` +
     (UI.debtCurrency !== cur() ? ` (≈ ${fmtBase(base)})` : "") +
-    `. Это личный долг — он не смешивается с общими тратами и не перекидывается на других.${priorNote}</span>`;
+    `. Сумма ляжет только на выбранного человека, остальных это не коснётся.${priorNote}</span>`;
 }
 
 function render() {
@@ -1789,32 +1773,17 @@ function render() {
   if (bal > 0) { pill.textContent = "Тебе должны"; pill.className = "hero-pill ok"; }
   else if (bal < 0) { pill.textContent = "Ты должен"; pill.className = "hero-pill bad"; }
   else { pill.textContent = "Всё в ноль"; pill.className = "hero-pill zero"; }
-  const me = (S.members || []).find(m => m.id === S.viewer.id);
-  const meShared = me ? (me.shared_balance_base || 0) : 0;
-  const mePersonal = me ? (me.personal_balance_base || 0) : 0;
-  $("myBalanceNote").textContent = (meShared !== 0 && mePersonal !== 0)
-    ? `По общим тратам: ${fmtSigned(meShared)} · личные долги: ${fmtSigned(mePersonal)}`
-    : bal > 0 ? "Ты в плюсе — эти деньги тебе вернут"
+  $("myBalanceNote").textContent = bal > 0 ? "Ты в плюсе — эти деньги тебе вернут"
     : bal < 0 ? "Закрой долг во вкладке «Долги»"
     : "Ты никому ничего не должен 🎉";
   $("totalSpent").textContent = fmtBase(S.total_base || 0);
   $("heroMembers").textContent = `${S.member_count}/${S.max_members}`;
   $("heroAvatars").innerHTML = (S.members || []).slice(0, 5).map(m => avatarHTML(m.name, m.id, true)).join("");
 
-  // transfers: shared expenses and personal debts separately
+  // transfers: one merged list
   const transfers = S.transfers || [];
   $("transfersCard").hidden = transfers.length === 0;
   $("transfersList").innerHTML = transfers.map(t => `<div class="transfer-row">
-    <div class="transfer-path">
-      <span class="transfer-person">${esc(t.from_name)}</span>
-      <span class="transfer-arrow">→</span>
-      <span class="transfer-person">${esc(t.to_name)}</span>
-    </div>
-    <span class="transfer-amt">${fmtBase(t.amount_base)}</span>
-  </div>`).join("");
-  const personalDebts = S.personal_debts || [];
-  $("personalDebtsCard").hidden = personalDebts.length === 0;
-  $("personalDebtsList").innerHTML = personalDebts.map(t => `<div class="transfer-row">
     <div class="transfer-path">
       <span class="transfer-person">${esc(t.from_name)}</span>
       <span class="transfer-arrow">→</span>
@@ -1846,16 +1815,8 @@ function render() {
   const sorted = [...S.members].sort((a, b) => b.balance_base - a.balance_base);
   $("balancesList").innerHTML = sorted.map(m => {
     const isMe = m.id === S.viewer.id;
-    const mShared = m.shared_balance_base || 0;
-    const mPersonal = m.personal_balance_base || 0;
     let note;
-    if (mShared !== 0 && mPersonal !== 0) {
-      note = `общие ${fmtSigned(mShared)} · личные ${fmtSigned(mPersonal)}`;
-    } else if (mPersonal !== 0) {
-      note = mPersonal > 0
-        ? (isMe ? "личный долг тебе" : "должны лично ему")
-        : (isMe ? "твой личный долг" : "личный долг");
-    } else if (m.balance_base > 0) note = isMe ? "тебе должны" : "должны ему";
+    if (m.balance_base > 0) note = isMe ? "тебе должны" : "должны ему";
     else if (m.balance_base < 0) note = isMe ? "твой долг банку" : "должен банку";
     else note = "в ноль";
     const link = m.link_payer ? `🔗 плательщик ${esc(memberName(m.link_payer))}` : "";
@@ -1888,75 +1849,64 @@ function render() {
     ? "Выйти можно, когда твой баланс станет нулевым"
     : "Баланс нулевой — можно выйти из банка";
 
-  // debts: settle (shared expenses and personal debts separately)
-  const personalPairs = S.personal_debts || [];
-  const personalOutgoing = {};
-  personalPairs.forEach(t => {
-    personalOutgoing[t.from_id] = (personalOutgoing[t.from_id] || 0) + t.amount_base;
+  // debts: settle (merged transfer list)
+  const allTransfers = S.transfers || [];
+  const outgoing = {};
+  allTransfers.forEach(t => {
+    (outgoing[t.from_id] = outgoing[t.from_id] || []).push(t);
   });
-  const sharedDebtors = S.members.filter(m => (m.shared_balance_base || 0) < 0);
-  const personalDebtors = S.members.filter(m => (personalOutgoing[m.id] || 0) > 0);
-  let settleScope = UI.settleScope === "personal" ? "personal" : "shared";
-  if (settleScope === "personal" && !personalDebtors.length && sharedDebtors.length) {
-    settleScope = "shared";
-  } else if (settleScope === "shared" && !sharedDebtors.length && personalDebtors.length) {
-    settleScope = "personal";
-  }
-  UI.settleScope = settleScope;
-  const debtors = settleScope === "personal" ? personalDebtors : sharedDebtors;
+  const outgoingTotal = id => (outgoing[id] || [])
+    .reduce((sum, t) => sum + (t.amount_base || 0), 0);
+  const debtors = S.members
+    .filter(m => (outgoing[m.id] || []).length > 0)
+    .sort((a, b) => outgoingTotal(b.id) - outgoingTotal(a.id));
   if (!UI.settleDebtor || !debtors.some(d => d.id === UI.settleDebtor)) {
     UI.settleDebtor = debtors.length ? debtors[0].id : null;
     UI.settleCreditor = null;
   }
-  $("settleScopeChips").innerHTML =
-    `<button type="button" class="chip soft${settleScope === "shared" ? " active" : ""}" data-settle-scope="shared">🏦 Общие траты</button>` +
-    `<button type="button" class="chip soft${settleScope === "personal" ? " active" : ""}" data-settle-scope="personal">📌 Личные долги</button>`;
   $("debtorChips").innerHTML = debtors.length
     ? personChipsHTML(debtors.map(m => ({
-        id: m.id, label: m.name,
-        badge: settleScope === "personal"
-          ? fmtBase(personalOutgoing[m.id] || 0)
-          : fmtBase(-(m.shared_balance_base || 0)),
+        id: m.id, label: m.name, badge: fmtBase(outgoingTotal(m.id)),
       })), UI.settleDebtor)
     : `<div class="empty-inline">🎉 Долгов нет — все в расчёте</div>`;
   $("settlePayerChips").innerHTML = personChipsHTML(
     S.members.map(m => ({ id: m.id, label: m.name, badge: m.id === S.viewer.id ? "ты" : "" })),
     UI.settlePayer);
   const debtor = S.members.find(m => m.id === UI.settleDebtor);
-  let creditors = [];
-  let directPair = null;
-  if (settleScope === "personal") {
-    creditors = debtor
-      ? personalPairs.filter(t => t.from_id === debtor.id).map(t => ({
-          id: t.to_id, amount_base: t.amount_base,
-        }))
-      : [];
-    if (!UI.settleCreditor || !creditors.some(c => c.id === UI.settleCreditor)) {
-      UI.settleCreditor = creditors.length ? creditors[0].id : null;
+  const creditorRows = debtor ? (outgoing[debtor.id] || []) : [];
+  if (creditorRows.length === 1) {
+    if (UI.settleCreditor == null || UI.settleCreditor === "all" ||
+        !creditorRows.some(t => t.to_id === UI.settleCreditor)) {
+      UI.settleCreditor = creditorRows[0].to_id;
     }
-    directPair = creditors.find(c => c.id === UI.settleCreditor) || null;
-    $("settleCreditorChips").innerHTML = creditors.map(c => {
-      const m = S.members.find(x => x.id === c.id);
-      return `<button type="button" class="chip soft${UI.settleCreditor === c.id ? " active" : ""}" data-creditor="${c.id}">→ ${esc(m ? m.name : memberName(c.id))} · ${fmtBase(c.amount_base)}</button>`;
-    }).join("");
+  } else if (creditorRows.length > 1) {
+    if (UI.settleCreditor == null ||
+        (UI.settleCreditor !== "all" &&
+         !creditorRows.some(t => t.to_id === UI.settleCreditor))) {
+      UI.settleCreditor = "all";
+    }
   } else {
-    creditors = debtor
-      ? S.members.filter(m => m.id !== debtor.id && (m.shared_balance_base || 0) > 0)
-      : S.members.filter(m => (m.shared_balance_base || 0) > 0);
-    if (UI.settleCreditor !== null && !creditors.some(c => c.id === UI.settleCreditor)) {
-      UI.settleCreditor = null;
-    }
-    $("settleCreditorChips").innerHTML =
-      `<button type="button" class="chip soft${UI.settleCreditor === null ? " active" : ""}" data-creditor="">🤝 Всем пропорционально</button>` +
-      creditors.map(c => `<button type="button" class="chip soft${UI.settleCreditor === c.id ? " active" : ""}" data-creditor="${c.id}">→ ${esc(c.name)} · ${fmtBase(c.shared_balance_base || 0)}</button>`).join("");
+    UI.settleCreditor = null;
   }
+  const creditorChips = [];
+  if (creditorRows.length > 1) {
+    creditorChips.push(
+      `<button type="button" class="chip soft${UI.settleCreditor === "all" ? " active" : ""}" data-creditor="all">🤝 Всем пропорционально</button>`);
+  }
+  creditorRows.forEach(t => {
+    const m = S.members.find(x => x.id === t.to_id);
+    creditorChips.push(
+      `<button type="button" class="chip soft${UI.settleCreditor === t.to_id ? " active" : ""}" data-creditor="${t.to_id}">→ ${esc(m ? m.name : memberName(t.to_id))} · ${fmtBase(t.amount_base)}</button>`);
+  });
+  $("settleCreditorChips").innerHTML = creditorChips.join("");
   $("settleFullBtn").classList.toggle("active", UI.settleMode === "full");
   $("settleCustomBtn").classList.toggle("active", UI.settleMode !== "full");
   $("settleCustomRow").hidden = UI.settleMode === "full";
   const sc = $("settleCurrency");
   if (sc.value !== UI.settleCurrency) sc.value = UI.settleCurrency;
   const hint = $("settleHint");
-  const creditor = creditors.find(c => c.id === UI.settleCreditor) || null;
+  const selectedCreditor = creditorRows.find(
+    t => t.to_id === UI.settleCreditor) || null;
   $("settleSubmit").disabled = !debtor;
   $("remindBtn").disabled = debtors.length === 0;
   const rStyle = (S && S.reminder_style) || "default";
@@ -1968,31 +1918,18 @@ function render() {
     : rStyle === "soprano"
       ? "Мафиозная семья, дон, консильери и разговор по-семейному в духе Нью-Джерси."
       : "Коротко, по-доброму, с лёгкой иронией.";
-  const hasAnyDebt = sharedDebtors.length > 0 || personalDebtors.length > 0;
+  const hasAnyDebt = allTransfers.length > 0;
   $("settleAllBtn").disabled = !hasAnyDebt;
   $("settleAllBtn2").hidden = !hasAnyDebt;
   if (!debtor) {
     hint.innerHTML = `<span>✨</span><span>Все долги закрыты — выбери что-то из истории или добавь новую трату.</span>`;
-  } else if (settleScope === "personal") {
-    let txt = `Личный долг <b>${esc(debtor.name)}</b>: ${fmtBase(personalOutgoing[debtor.id] || 0)}.`;
-    if (directPair) {
-      txt += ` Отдаём только <b>${esc(memberName(creditor.id))}</b> (лично ему должен ${fmtBase(directPair.amount_base)}) — можно закрыть до ${fmtBase(directPair.amount_base)}.`;
-    } else {
-      txt += " Выбери получателя личного долга.";
-    }
-    txt += " Личные долги не смешиваются с общими тратами.";
-    if (UI.settlePayer !== debtor.id) {
-      txt += " Оплата за другого — подарок: баланс плательщика не изменится.";
-    }
-    hint.innerHTML = `<span>💡</span><span>${txt}</span>`;
   } else {
-    const sharedDebt = -(debtor.shared_balance_base || 0);
-    let txt = `Долг по общим тратам <b>${esc(debtor.name)}</b>: ${fmtBase(sharedDebt)}.`;
-    if (creditor) {
-      const limit = Math.min(sharedDebt, creditor.shared_balance_base || 0);
-      txt += ` Отдаём только <b>${esc(creditor.name)}</b> (по общим тратам ему должны ${fmtBase(creditor.shared_balance_base || 0)}) — можно закрыть до ${fmtBase(limit)}.`;
+    let txt;
+    if (selectedCreditor) {
+      txt = `Долг <b>${esc(debtor.name)}</b> перед <b>${esc(memberName(selectedCreditor.to_id))}</b>: ${fmtBase(selectedCreditor.amount_base)}.`;
     } else {
-      txt += " Сумма разойдётся пропорционально всем кредиторам по общим тратам — или выбери одного человека выше.";
+      const totalOut = outgoingTotal(debtor.id);
+      txt = `Долг <b>${esc(debtor.name)}</b> — всего ${fmtBase(totalOut)}. Сумма разойдётся пропорционально кредиторам.`;
     }
     if (UI.settlePayer !== debtor.id) {
       txt += " Оплата за другого — подарок: баланс плательщика не изменится.";
@@ -2088,20 +2025,10 @@ bindChips("debtorChips", id => {
   render();
 });
 bindChips("settlePayerChips", id => { UI.settlePayer = +id; haptic("select"); render(); });
-$("settleScopeChips").addEventListener("click", e => {
-  const b = e.target.closest("[data-settle-scope]");
-  if (!b) return;
-  UI.settleScope = b.dataset.settleScope === "personal" ? "personal" : "shared";
-  UI.settleDebtor = null;
-  UI.settleCreditor = null;
-  UI.settleMode = "full";
-  haptic("select");
-  render();
-});
 $("settleCreditorChips").addEventListener("click", e => {
   const b = e.target.closest("[data-creditor]");
   if (!b) return;
-  UI.settleCreditor = b.dataset.creditor ? +b.dataset.creditor : null;
+  UI.settleCreditor = b.dataset.creditor === "all" ? "all" : +b.dataset.creditor;
   haptic("select");
   render();
 });
@@ -2683,12 +2610,10 @@ async function sendReminder() {
 }
 function settleAllConfirm() {
   const transfers = (S && S.transfers) || [];
-  const personal = (S && S.personal_debts) || [];
-  if (!transfers.length && !personal.length) { toast("Долгов нет — все в расчёте 🎉"); return; }
-  const lines = [
-    ...transfers.map(t => `${t.from_name} → ${t.to_name}: ${fmtBase(t.amount_base)}`),
-    ...personal.map(t => `📌 ${t.from_name} → ${t.to_name}: ${fmtBase(t.amount_base)}`),
-  ].join("; ");
+  if (!transfers.length) { toast("Долгов нет — все в расчёте 🎉"); return; }
+  const lines = transfers
+    .map(t => `${t.from_name} → ${t.to_name}: ${fmtBase(t.amount_base)}`)
+    .join("; ");
   confirmPopup("Закрыть все долги?",
     `Все долги будут погашены от имени должников: ${lines}. Балансы станут нулевыми.`,
     ok => {
@@ -2928,7 +2853,7 @@ $("debtSubmit").addEventListener("click", async () => {
     $("debtAmount").value = "";
     $("debtTitle").value = "";
     await load();
-    toast(`Личный долг записан: ${debtorLabel} → ${memberName(UI.debtCreditor)} 📌`);
+    toast(`Долг записан: ${debtorLabel} → ${memberName(UI.debtCreditor)} 📌`);
   } catch (e) {
     toast(e.message, false);
   } finally {
@@ -2948,9 +2873,9 @@ $("settleSubmit").addEventListener("click", async () => {
   const body = {
     chat_id: +CHAT_ID, debtor_id: UI.settleDebtor, payer_id: UI.settlePayer,
     full: UI.settleMode === "full",
-    scope: UI.settleScope === "personal" ? "personal" : "shared",
+    scope: "combined",
   };
-  if (UI.settleCreditor !== null) body.creditor_id = UI.settleCreditor;
+  if (typeof UI.settleCreditor === "number") body.creditor_id = UI.settleCreditor;
   if (UI.settleMode !== "full") {
     const amount = parseAmount($("settleAmount").value);
     if (!amount) { toast("Укажи сумму", false); $("settleAmount").focus(); return; }

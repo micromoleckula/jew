@@ -1051,6 +1051,106 @@ class Store:
             key=lambda x: (-x[2], x[0], x[1]),
         )
 
+    def combined_transfers(self, chat_id: int):
+        """Current transfers as one merged list.
+
+        Shared-expense minimal transfers are merged with directed personal
+        debts. Obligations between the same two people offset each other, but
+        a personal debt is never passed through a third participant.
+        Each row: from_id, to_id, amount_base, shared_base, personal_base.
+        """
+        shared = self.shared_balances(chat_id)
+        personal = self.personal_debts_map(chat_id)
+        return combine_transfers(
+            simplify_debts(shared),
+            [(d, c, v) for (d, c), v in personal.items()],
+        )
+
+    def outgoing_transfers(self, chat_id: int, debtor_id: int):
+        """Merged transfers where `debtor_id` is the one who pays."""
+        debtor_id = int(debtor_id)
+        return [t for t in self.combined_transfers(chat_id)
+                if t["from_id"] == debtor_id]
+
+    def close_combined(self, chat_id: int, payer, debtor, amount_base,
+                       creditor=None):
+        """Settle part/all of the merged transfers owed by `debtor`.
+
+        Without `creditor` the amount is spread proportionally over all
+        outgoing rows; with `creditor` only that pair is paid. Each row is
+        recorded as a personal and/or shared settlement so both ledgers stay
+        consistent without netting across unrelated people.
+        """
+        if amount_base is None:
+            raise ValueError("Сумма должна быть больше нуля")
+        try:
+            amount_base = int(amount_base)
+        except Exception:
+            raise ValueError("Сумма должна быть больше нуля")
+        if amount_base <= 0:
+            raise ValueError("Сумма должна быть больше нуля")
+        debtor = int(debtor)
+        if not self.get_member(chat_id, debtor):
+            raise ValueError("Участник не найден в банке")
+        rows = self.outgoing_transfers(chat_id, debtor)
+        if creditor is not None:
+            creditor = int(creditor)
+            if creditor == debtor:
+                raise ValueError("Должник не может платить долг самому себе")
+            if not self.get_member(chat_id, creditor):
+                raise ValueError("Участник не найден в банке")
+            rows = [t for t in rows if t["to_id"] == creditor]
+        if not rows:
+            raise ValueError("Этому участнику ничего не должны")
+        total = sum(int(t["amount_base"]) for t in rows)
+        amount = min(amount_base, total)
+        if amount <= 0:
+            raise ValueError("Сумма должна быть больше нуля")
+        if amount >= total:
+            alloc = [int(t["amount_base"]) for t in rows]
+        elif len(rows) == 1:
+            alloc = [amount]
+        else:
+            alloc = [0] * len(rows)
+            rems = []
+            allocated = 0
+            for i, t in enumerate(rows):
+                exact = amount * int(t["amount_base"])
+                cents, rem = divmod(exact, total)
+                cents = min(cents, int(t["amount_base"]))
+                alloc[i] = cents
+                allocated += cents
+                rems.append((rem, i))
+            leftover = amount - allocated
+            rems.sort(key=lambda x: (-x[0], x[1]))
+            i = 0
+            while leftover > 0:
+                idx = rems[i % len(rems)][1]
+                if alloc[idx] < int(rows[idx]["amount_base"]):
+                    alloc[idx] += 1
+                    leftover -= 1
+                i += 1
+        created = []
+        settled = 0
+        for t, cents in zip(rows, alloc):
+            if cents <= 0:
+                continue
+            personal = min(int(t.get("personal_base") or 0), cents)
+            shared = cents - personal
+            if personal > 0:
+                self.add_settlement(
+                    chat_id, payer, debtor, personal,
+                    creditor=t["to_id"], scope="personal")
+                created.append((t["to_id"], personal, "personal"))
+                settled += personal
+            if shared > 0:
+                self.add_settlement(
+                    chat_id, payer, debtor, shared,
+                    creditor=t["to_id"], scope="shared")
+                created.append((t["to_id"], shared, "shared"))
+                settled += shared
+        return {"amount_base": settled, "parts": created}
+
     def balances(self, chat_id: int) -> dict:
         """user_id -> total USD cents (shared + personal). Positive: owed."""
         shared, personal_eff = self._ledger_maps(chat_id)
@@ -1501,3 +1601,63 @@ def simplify_debts(balances: dict):
         if debtors[debtor] <= 0:
             del debtors[debtor]
     return transfers
+
+
+def combine_transfers(shared_transfers, personal_pairs):
+    """Merge shared minimal transfers with directed personal debts.
+
+    Between the same unordered pair, shared and personal obligations offset
+    each other first; whatever remains is shown once. A personal debt is never
+    netted against a third participant's debt.
+
+    Returns sorted dicts: from_id, to_id, amount_base, shared_base,
+    personal_base.
+    """
+    shared_net: dict[tuple[int, int], int] = {}
+    personal_net: dict[tuple[int, int], int] = {}
+    pairs = set()
+
+    def add(bucket, debtor, creditor, cents):
+        debtor, creditor, cents = int(debtor), int(creditor), int(cents)
+        if not cents or debtor == creditor:
+            return
+        a, b = (debtor, creditor) if debtor < creditor else (creditor, debtor)
+        pairs.add((a, b))
+        key = (debtor, creditor)
+        bucket[key] = bucket.get(key, 0) + cents
+
+    for d, c, v in shared_transfers or ():
+        add(shared_net, d, c, v)
+    for d, c, v in (personal_pairs or ()):
+        add(personal_net, d, c, v)
+
+    out = []
+    for a, b in pairs:
+        s = shared_net.get((a, b), 0) - shared_net.get((b, a), 0)
+        p = personal_net.get((a, b), 0) - personal_net.get((b, a), 0)
+        if s and p and (s > 0) != (p > 0):
+            if s > 0:
+                cancel = min(s, -p)
+                s -= cancel
+                p += cancel
+            else:
+                cancel = min(-s, p)
+                s += cancel
+                p -= cancel
+        total = s + p
+        if total == 0:
+            continue
+        if total > 0:
+            debtor, creditor = a, b
+        else:
+            debtor, creditor = b, a
+            total = -total
+        out.append({
+            "from_id": debtor,
+            "to_id": creditor,
+            "amount_base": total,
+            "shared_base": abs(s),
+            "personal_base": abs(p),
+        })
+    out.sort(key=lambda r: (-r["amount_base"], r["from_id"], r["to_id"]))
+    return out
