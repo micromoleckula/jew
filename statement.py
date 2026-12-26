@@ -2,7 +2,7 @@
 
 Builds a structured report for a period (or all time), then renders it as
 HTML/plain text for Telegram and as a UTF-8 CSV file. The report explains
-who paid what, who owes whom, what was added as personal debt and how debts
+who paid what, who owes whom, what was added as a debt and how debts
 were settled.
 """
 
@@ -352,7 +352,7 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
         f"🛒 Трат: {exp_count} на сумму {b(summary.get('spent_display') or '0')}")
     if debt_count:
         lines.append(
-            f"📌 Личных долгов оформлено: {debt_count} на сумму "
+            f"📌 Долгов оформлено: {debt_count} на сумму "
             f"{b(summary.get('debts_added_display') or '0')}")
     if set_count:
         lines.append(
@@ -436,7 +436,7 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
 
     debts = data.get("debts") or []
     if debts:
-        lines += ["", b("━━ ЛИЧНЫЕ ДОЛГИ ЗА ПЕРИОД ━━")]
+        lines += ["", b("━━ ДОЛГИ ЗА ПЕРИОД ━━")]
         for x in debts:
             title_txt = (f"«{e(x['title'])}»: " if x.get("title")
                          and x["title"] != "Долг" else "")

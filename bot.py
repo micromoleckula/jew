@@ -271,6 +271,22 @@ def render_main(st: Store, chat_id: int, viewer_id: int, rates: dict):
             lines.append("Ты должен банку — закрой кнопкой «💸 Оплатить долг»")
         else:
             lines.append("Всё в ноль 🎉")
+        transfers = st.combined_transfers(chat_id)
+        out_rows = [t for t in transfers if int(t["from_id"]) == int(viewer_id)]
+        in_rows = [t for t in transfers if int(t["to_id"]) == int(viewer_id)]
+        if out_rows or in_rows:
+            names = {m["user_id"]: member_label(m) for m in members}
+            lines.append("")
+            if out_rows:
+                lines.append("↗ Ты переводишь: " + ", ".join(
+                    f"{esc(name_of(names, t['to_id']))} — "
+                    f"{fmt_in(int(t['amount_base']), currency, rates)}"
+                    for t in out_rows))
+            if in_rows:
+                lines.append("↙ Ты получаешь: " + ", ".join(
+                    f"{esc(name_of(names, t['from_id']))} — "
+                    f"{fmt_in(int(t['amount_base']), currency, rates)}"
+                    for t in in_rows))
     else:
         lines.append("")
         lines.append("👋 Ты ещё не в банке. Нажми «✅ Вступить в общий банк» — и новые траты поделятся и на тебя.")
@@ -290,9 +306,17 @@ def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
     members = st.list_members(chat_id)
     balances = st.balances(chat_id)
     lines = [f"💰 <b>Балансы</b> <i>(в {currency}, по текущему курсу)</i>", ""]
+    names = {m["user_id"]: member_label(m) for m in members}
+    transfers = st.combined_transfers(chat_id)
+    out_map: dict[int, list] = {}
+    in_map: dict[int, list] = {}
+    for t in transfers:
+        out_map.setdefault(int(t["from_id"]), []).append(t)
+        in_map.setdefault(int(t["to_id"]), []).append(t)
     ordered = sorted(members, key=lambda m: -balances.get(m["user_id"], 0))
     for m in ordered:
-        bal = balances.get(m["user_id"], 0)
+        uid = int(m["user_id"])
+        bal = balances.get(uid, 0)
         label = member_label(m)
         mark = " &larr; ты" if m["user_id"] == viewer_id else ""
         if bal > 0:
@@ -306,9 +330,17 @@ def render_balances(st: Store, chat_id: int, viewer_id: int, rates: dict):
             payer = next((x for x in members if x["user_id"] == m["link_payer"]), None)
             if payer:
                 line += f"\n  🔗 платит за него {esc(member_label(payer))}"
+        if out_map.get(uid):
+            line += "\n  ↗ переводит: " + ", ".join(
+                f"{esc(name_of(names, t['to_id']))} — "
+                f"{fmt_in(int(t['amount_base']), currency, rates)}"
+                for t in out_map[uid])
+        if in_map.get(uid):
+            line += "\n  ↙ получает: " + ", ".join(
+                f"{esc(name_of(names, t['from_id']))} — "
+                f"{fmt_in(int(t['amount_base']), currency, rates)}"
+                for t in in_map[uid])
         lines.append(line)
-    names = {m["user_id"]: member_label(m) for m in members}
-    transfers = st.combined_transfers(chat_id)
     if transfers:
         lines.append("")
         lines.append("↔️ <b>Кто кому переводит:</b>")
@@ -1040,7 +1072,7 @@ INSTRUCTION_TEXT = (
     "Любую свою запись можно изменить («✏️ Изменить»: название, сумма, категория, участник, "
     "заметка, чек) или удалить («🗑 Удалить»); после удаления 24 часа доступна «♻️ Корзина». "
     "«📤 CSV» пришлёт историю файлом, «📄 Выписка» (команда /statement) — подробный отчёт: "
-    "кто что заплатил, доли, личные долги, кто кому платит и закрытия долгов за период "
+    "кто что заплатил, доли, долги, кто кому платит и закрытия долгов за период "
     "(можно отправить в чат или скачать CSV), «📊 Итоги» покажет траты месяца по категориям. "
     "🔔 Напомнить — напоминание должникам в чат; «🎭 Стиль» переключает обычный тон, "
     "«Рофлан-едишн» (маты и коллекторский вайб) и «Сопрано-едишн» (семья, дон и "

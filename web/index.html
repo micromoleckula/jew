@@ -202,6 +202,9 @@
     margin-top: 7px; font-variant-numeric: tabular-nums; text-shadow: 0 2px 10px rgba(0, 0, 0, .12);
   }
   .hero-note { font-size: 13px; opacity: .84; margin-top: 4px; }
+  .hero-flows { position: relative; z-index: 1; margin-top: 6px; font-size: 12.5px; line-height: 1.5; opacity: .92; }
+  .hero-flows:empty { display: none; }
+  .flow-line { color: var(--hint); }
   .hero-meta {
     display: flex; gap: 16px; margin-top: 14px; padding-top: 12px;
     border-top: 1px solid rgba(255, 255, 255, .20);
@@ -602,6 +605,7 @@
     </div>
     <div class="hero-amount" id="myBalance">—</div>
     <div class="hero-note" id="myBalanceNote"></div>
+    <div class="hero-flows" id="myBalanceFlows"></div>
     <div class="hero-meta">
       <div class="hero-meta-item">
         <span>Всего потрачено</span>
@@ -1758,6 +1762,22 @@ function updateDebtHint() {
     `. Сумма ляжет только на выбранного человека, остальных это не коснётся.${priorNote}</span>`;
 }
 
+function memberFlowsHTML(id, isMe) {
+  const list = (S && S.transfers) || [];
+  const out = list.filter(t => t.from_id === id);
+  const inc = list.filter(t => t.to_id === id);
+  const rows = [];
+  if (out.length) {
+    rows.push(`${isMe ? "↗ Ты переводишь" : "↗ переводит"}: ` + out.map(t =>
+      `${esc(t.to_name)} — ${fmtBase(t.amount_base)}`).join(", "));
+  }
+  if (inc.length) {
+    rows.push(`${isMe ? "↙ Ты получаешь" : "↙ получает"}: ` + inc.map(t =>
+      `${esc(t.from_name)} — ${fmtBase(t.amount_base)}`).join(", "));
+  }
+  return rows.map(x => `<div class="row-sub flow-line">${x}</div>`).join("");
+}
+
 function render() {
   if (!S || !S.is_member) return;
 
@@ -1774,8 +1794,9 @@ function render() {
   else if (bal < 0) { pill.textContent = "Ты должен"; pill.className = "hero-pill bad"; }
   else { pill.textContent = "Всё в ноль"; pill.className = "hero-pill zero"; }
   $("myBalanceNote").textContent = bal > 0 ? "Ты в плюсе — эти деньги тебе вернут"
-    : bal < 0 ? "Закрой долг во вкладке «Долги»"
+    : bal < 0 ? "Ты должен банку — закрой долг во вкладке «Долги»"
     : "Ты никому ничего не должен 🎉";
+  $("myBalanceFlows").innerHTML = memberFlowsHTML(S.viewer.id, true);
   $("totalSpent").textContent = fmtBase(S.total_base || 0);
   $("heroMembers").textContent = `${S.member_count}/${S.max_members}`;
   $("heroAvatars").innerHTML = (S.members || []).slice(0, 5).map(m => avatarHTML(m.name, m.id, true)).join("");
@@ -1824,7 +1845,7 @@ function render() {
     return `<div class="row-item">${avatarHTML(m.name, m.id)}
       <div class="row-main">
         <div class="row-title">${esc(m.name)}${isMe ? '<span class="you-tag">ты</span>' : ""}</div>
-        <div class="row-sub">${note}${link ? " · " + link : ""}</div>
+        <div class="row-sub">${note}${link ? " · " + link : ""}</div>${memberFlowsHTML(m.id, isMe)}
       </div>
       <div class="row-amt-wrap"><div class="row-amt ${cls}">${fmtSigned(m.balance_base)}</div></div>
     </div>`;

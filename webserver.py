@@ -365,7 +365,7 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
                 limit_base = sum(int(t["amount_base"]) for t in outgoing)
             elif scope == "personal":
                 if body.get("creditor_id") is None:
-                    raise ApiError(400, "Выбери, кому отдаём личный долг")
+                    raise ApiError(400, "Выбери, кому отдаём долг")
                 try:
                     creditor_id = int(body.get("creditor_id"))
                 except Exception:
