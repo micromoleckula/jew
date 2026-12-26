@@ -120,18 +120,23 @@ Python-рантайма), `requirements.txt`, `vercel.json` (регион фун
 Авторизация Mini App — подписанный Telegram-токен (initData), который
 фронт шлёт как `Authorization: Bearer <initData>` (заголовок
 `X-Telegram-Init-Data` тоже принимается); сервер проверяет подпись
-токеном бота. Отдельных секретов не нужно: публичный адрес для кнопок
-WebApp бот берёт из Host webhook-запроса (env `WEBAPP_URL`/`APP_URL`
-по-прежнему можно задать для явного оверрайда).
+токеном бота. Публичный адрес для кнопок WebApp бот берёт из `WEBAPP_URL`
+(или `APP_URL`), а если они не заданы — из Host webhook-запроса.
+
+На Vercel (или при `APP_ENV=production`) сервис работает fail-closed:
+без `TELEGRAM_WEBHOOK_SECRET`/`WEBHOOK_SECRET` вебхук отвечает 403, без
+`CRON_SECRET` — 403 на `/api/cron`. Dev-авторизация по `X-Dev-User-Id`
+в production отключена.
 
 1. **Проект Vercel:** Settings → General → **Root Directory = корень (`nextapp` убрать)** → Save.
 2. **Environment Variables (Production):**
    - `TELEGRAM_BOT_TOKEN` (или `BOT_TOKEN`) — рабочий токен от BotFather;
    - `DATABASE_URL` — **pooled**-строка Neon (`*-pooler.*`);
-   - опционально `TELEGRAM_WEBHOOK_SECRET` — случайная строка, сверяется с заголовком Telegram;
-   - опционально `CRON_SECRET` — если задан, `/api/cron` требует
+   - `TELEGRAM_WEBHOOK_SECRET` — **обязателен** на Vercel: случайная строка, сверяется с заголовком Telegram;
+   - `CRON_SECRET` — **обязателен** на Vercel: `/api/cron` требует
      `Authorization: Bearer <CRON_SECRET>` (Vercel Cron сам подставляет его
      из env);
+   - опционально `WEBAPP_URL` / `APP_URL` — фиксированный публичный адрес Mini App;
    - опционально `MAX_MEMBERS=5`.
 3. **Deploy.** Билд должен найти Python-entrypoint `app.py` и задеплоить
    функцию. Проверка: `GET /api/health` отдаёт `{"ok": true, ...}`,
@@ -142,10 +147,8 @@ WebApp бот берёт из Host webhook-запроса (env `WEBAPP_URL`/`APP
 ```bash
 curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://<домен>.vercel.app/api/telegram","drop_pending_updates":true,"allowed_updates":["message","callback_query"]}'
+  -d '{"url":"https://<домен>.vercel.app/api/telegram","drop_pending_updates":true,"allowed_updates":["message","callback_query"],"secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
 ```
-
-   Если задан `TELEGRAM_WEBHOOK_SECRET`, добавь в JSON `"secret_token":"<тот же секрет>"`.
 
 5. В группе: `/jewish` — панель придёт уже от задеплоенного бота.
 
@@ -219,8 +222,8 @@ curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" \
 
 Все действия Mini App требуют подписанный Telegram initData
 (`Authorization: Bearer <initData>` или `X-Telegram-Init-Data`) и членство в
-банке; для локальной отладки можно задать `WEBAPP_DEV_USER_ID` и заголовок
-`X-Dev-User-Id`.
+банке; для локальной отладки вне production можно задать
+`WEBAPP_DEV_USER_ID` и заголовок `X-Dev-User-Id`.
 
 | Метод и путь | Назначение |
 |---|---|
@@ -236,9 +239,19 @@ curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" \
 | `POST /api/template/add`, `/api/template/delete` | личные шаблоны трат |
 | `POST /api/recurring/add`, `/api/recurring/delete` | регулярные платежи |
 | `GET /api/export?chat_id=` | выгрузка истории в CSV (`text/csv`) |
-| `GET /api/cron` | фоновая уборка (если задан `CRON_SECRET` — с `Authorization: Bearer <CRON_SECRET>`) |
+| `GET /api/cron` | фоновая уборка (`Authorization: Bearer <CRON_SECRET>`; на Vercel секрет обязателен) |
 | `POST /api/telegram` | вебхук Telegram |
 
 Фоновая уборка (`run_housekeeping`) чистит корзину старше 7 дней, отправляет
 напоминания о регулярных платежах (один раз в месяц на платёж) и недельную
 сводку (раз в 7 дней на чат, первый запуск только запоминает дату и молчит).
+
+## Тесты
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Набор на stdlib `unittest` (72 теста): SQLite-хранилище, деньги/валидация,
+сервисы, выписки/CSV, подпись initData, действия Mini App и рендеры бота.
+Сеть и Telegram API не используются.
