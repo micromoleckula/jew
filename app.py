@@ -67,7 +67,7 @@ from money import (
     parse_to_minor,
     to_base_cents,
 )
-from store import BankFullError, Store, simplify_debts
+from store import BankFullError, Store
 from webserver import validate_init_data
 
 logging.basicConfig(
@@ -386,7 +386,7 @@ def _state_payload(st: Store, chat_id: int, user: dict, rates: dict) -> dict:
             "to_id": c,
             "to_name": names.get(c, str(c)),
             "amount_base": v,
-        } for d, c, v in simplify_debts(balances)],
+        } for d, c, v in st.pairwise_debts(chat_id)],
         "history": history,
         "history_total": st.history_count(chat_id),
         "deleted": deleted,
@@ -498,12 +498,7 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             raise ApiError(400, "Выбери, чей долг и кто платит")
         if not st.get_member(chat_id, debtor_id) or not st.get_member(chat_id, payer_id):
             raise ApiError(400, "Участник не найден в банке")
-        balances = st.balances(chat_id)
-        debt = -balances.get(debtor_id, 0)
-        if debt <= 0:
-            raise ApiError(400, "У этого участника нет долга")
         creditor_id = None
-        limit_base = debt
         if body.get("creditor_id") is not None:
             try:
                 creditor_id = int(body.get("creditor_id"))
@@ -513,10 +508,17 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
                 raise ApiError(400, "Должник не может платить долг самому себе")
             if not st.get_member(chat_id, creditor_id):
                 raise ApiError(400, "Получатель не найден в банке")
-            credit = balances.get(creditor_id, 0)
-            if credit <= 0:
+            owed_direct = st.pairwise_debts_map(chat_id).get(
+                (debtor_id, creditor_id), 0)
+            if owed_direct <= 0:
                 raise ApiError(400, "Этому участнику ничего не должны")
-            limit_base = min(debt, credit)
+            limit_base = owed_direct
+        else:
+            balances = st.balances(chat_id)
+            debt = -balances.get(debtor_id, 0)
+            if debt <= 0:
+                raise ApiError(400, "У этого участника нет долга")
+            limit_base = debt
         if body.get("full"):
             amount_base = limit_base
         else:
@@ -527,8 +529,6 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
             amount_base = to_base_cents(
                 minor, currency, await _rates(st, required=True))
             if amount_base > limit_base:
-                if creditor_id is not None and amount_base > debt:
-                    raise ApiError(400, "Сумма больше долга")
                 if creditor_id is not None:
                     raise ApiError(400, "Сумма больше того, что должны выбранному получателю")
                 raise ApiError(400, "Сумма больше долга")
@@ -592,7 +592,7 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
                 val = from_base_cents(base_cents, currency, rates)
                 sign = "+" if val > 0 else ""
                 return sign + format_money(val, currency)
-            note += (f"\nБаланс {esc(names.get(debtor_id, debtor_id))}: "
+            note += (f"\nНетто-баланс {esc(names.get(debtor_id, debtor_id))}: "
                      f"{_signed_in_debt_currency(debtor_before)} → "
                      f"{_signed_in_debt_currency(debtor_after)}")
         await _notify(chat_id, note)
@@ -716,19 +716,17 @@ async def _do_action(st: Store, action: str, chat_id: int, user: dict, body: dic
         return {"ok": True}
 
     if action == "settle_all":
-        balances = st.balances(chat_id)
-        debtors = sorted(
-            [(uid, -cents) for uid, cents in balances.items() if cents < 0],
-            key=lambda x: (-x[1], x[0]),
-        )
-        if not debtors:
+        pairs = st.pairwise_debts(chat_id)
+        if not pairs:
             raise ApiError(400, "Долгов нет — все в расчёте 🎉")
         closed = 0
-        for debtor_id, debt in debtors:
-            if not st.get_member(chat_id, debtor_id):
+        for debtor_id, creditor_id, cents in pairs:
+            if (not st.get_member(chat_id, debtor_id)
+                    or not st.get_member(chat_id, creditor_id)):
                 continue
             try:
-                st.add_settlement(chat_id, debtor_id, debtor_id, debt)
+                st.add_settlement(
+                    chat_id, debtor_id, debtor_id, cents, creditor=creditor_id)
                 closed += 1
             except ValueError:
                 pass
