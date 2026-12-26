@@ -19,7 +19,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from money import CURRENCIES, RatesUnavailable, fetch_rates, parse_to_minor, to_base_cents
-from store import BankFullError, Store
+from store import BankFullError, Store, simplify_debts
 
 INDEX_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "index.html")
 MAX_BODY = 64 * 1024
@@ -257,7 +257,7 @@ def make_handler(st: Store, token: str, dev_user_id: str = ""):
             transfers = [
                 {"from_id": d, "from_name": names.get(d, str(d)),
                  "to_id": c, "to_name": names.get(c, str(c)), "amount_base": v}
-                for d, c, v in st.pairwise_debts(chat_id)
+                for d, c, v in simplify_debts(balances)
             ]
             base.update({
                 "viewer": {"id": user_id, "currency": member.get("currency") or "USD",

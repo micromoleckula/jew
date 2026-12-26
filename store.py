@@ -727,116 +727,32 @@ class Store:
             i += 1
         return [(uid, cents) for uid, cents, _ in allocs if cents > 0]
 
-    def pairwise_debts_map(self, chat_id: int) -> dict[tuple[int, int], int]:
-        """Direct pair obligations without cross-member netting.
-
-        {(debtor, creditor): cents} built from active expenses/debts minus
-        settlement allocations, then netted only within the same unordered
-        pair. This keeps chains/offsets visible: if A owes B 48 and B is owed
-        20 by C, the pairs stay B->A 48 and C->B 20 instead of rerouting C->A.
-        """
-        with self._lock:
-            rows = self._exec(
-                "SELECT id, kind, payer, debtor, amount_base FROM expenses "
-                "WHERE chat_id=? AND deleted_at IS NULL",
-                (chat_id,),
-            ).fetchall()
-            share_rows = self._exec(
-                "SELECT s.expense_id, s.debtor, s.cents FROM shares s "
-                "JOIN expenses e ON e.id = s.expense_id "
-                "WHERE s.chat_id=? AND e.chat_id=? AND e.deleted_at IS NULL",
-                (chat_id, chat_id),
-            ).fetchall()
-            alloc_rows = self._exec(
-                "SELECT a.expense_id, a.creditor, a.cents FROM settlement_allocations a "
-                "JOIN expenses e ON e.id = a.expense_id "
-                "WHERE a.chat_id=? AND e.chat_id=? AND e.deleted_at IS NULL",
-                (chat_id, chat_id),
-            ).fetchall()
-        shares_by: dict[int, list[tuple[int, int]]] = {}
-        for r in share_rows:
-            cents = int(r["cents"] or 0)
-            if cents > 0:
-                shares_by.setdefault(int(r["expense_id"]), []).append(
-                    (int(r["debtor"]), cents))
-        allocs_by: dict[int, list[tuple[int, int]]] = {}
-        for r in alloc_rows:
-            cents = int(r["cents"] or 0)
-            if cents > 0:
-                allocs_by.setdefault(int(r["expense_id"]), []).append(
-                    (int(r["creditor"]), cents))
-        raw: dict[tuple[int, int], int] = {}
-
-        def add(debtor: int, creditor: int, cents: int):
-            if debtor == creditor or not cents:
-                return
-            raw[(debtor, creditor)] = raw.get((debtor, creditor), 0) + cents
-
-        for row in rows:
-            kind = row["kind"]
-            eid = int(row["id"])
-            if kind == "expense":
-                payer = int(row["payer"])
-                for debtor, cents in shares_by.get(eid, []):
-                    add(debtor, payer, cents)
-            elif kind == "debt":
-                add(int(row["debtor"]), int(row["payer"]), int(row["amount_base"] or 0))
-            elif kind == "settlement":
-                debtor = int(row["debtor"])
-                for creditor, cents in allocs_by.get(eid, []):
-                    add(debtor, creditor, -cents)
-        # Net opposing obligations of the same two people; keep other pairs intact.
-        unordered: dict[tuple[int, int], int] = {}
-        for (debtor, creditor), cents in raw.items():
-            if debtor < creditor:
-                key = (debtor, creditor)
-                unordered[key] = unordered.get(key, 0) + cents
-            else:
-                key = (creditor, debtor)
-                unordered[key] = unordered.get(key, 0) - cents
-        out: dict[tuple[int, int], int] = {}
-        for (a, b), cents in unordered.items():
-            if cents > 0:
-                out[(a, b)] = cents
-            elif cents < 0:
-                out[(b, a)] = -cents
-        return out
-
-    def pairwise_debts(self, chat_id: int):
-        """[(debtor, creditor, cents), ...] direct pair obligations."""
-        pairs = self.pairwise_debts_map(chat_id)
-        return sorted(
-            ((debtor, creditor, cents) for (debtor, creditor), cents in pairs.items()),
-            key=lambda x: (-x[2], x[0], x[1]),
-        )
-
     def add_settlement(self, chat_id, payer, debtor, amount_base,
                        creditor=None) -> int:
         """Close `amount_base` of debtor's debt as a gift paid by `payer`:
         debtor balance += amount, creditors' balances -= allocations.
 
-        With `creditor` the repayment targets that one direct pair obligation
-        (capped by what debtor owes creditor pairwise); without it the amount
-        is spread across all creditors proportionally (legacy behaviour)."""
-        balances = None
+        With `creditor` the repayment goes to that one member only (capped
+        by what they are owed); without it the amount is spread across all
+        creditors proportionally (legacy behaviour)."""
+        balances = self.balances(chat_id)
+        debt = -balances.get(debtor, 0)
+        if debt <= 0:
+            raise ValueError("У этого участника нет долга")
         if creditor is not None:
             creditor = int(creditor)
             if creditor == int(debtor):
                 raise ValueError("Должник не может платить долг самому себе")
             if not self.get_member(chat_id, creditor):
                 raise ValueError("Участник не найден в банке")
-            owed = self.pairwise_debts_map(chat_id).get((int(debtor), creditor), 0)
-            if owed <= 0:
+            credit = balances.get(creditor, 0)
+            if credit <= 0:
                 raise ValueError("Этому участнику ничего не должны")
-            amount_base = min(int(amount_base), owed)
+            amount_base = min(int(amount_base), debt, credit)
             if amount_base <= 0:
                 raise ValueError("Сумма должна быть больше нуля")
             allocations = [(creditor, amount_base)]
         else:
-            balances = self.balances(chat_id)
-            debt = -balances.get(debtor, 0)
-            if debt <= 0:
-                raise ValueError("У этого участника нет долга")
             amount_base = min(int(amount_base), debt)
             if amount_base <= 0:
                 raise ValueError("Сумма должна быть больше нуля")

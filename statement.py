@@ -16,6 +16,7 @@ from datetime import datetime
 
 import extras
 from money import CURRENCIES, format_money, format_signed, from_base_cents
+from store import simplify_debts
 
 MONTHS_RU = [
     "январь", "февраль", "март", "апрель", "май", "июнь",
@@ -249,7 +250,7 @@ def build_statement(st, chat_id: int, viewer_id: int, rates: dict,
     out_members.sort(key=lambda x: (not x["is_member"], -x["balance_base"], x["id"]))
 
     transfers = []
-    for debtor, creditor, cents in st.pairwise_debts(chat_id):
+    for debtor, creditor, cents in simplify_debts(balances):
         transfers.append({
             "from_id": int(debtor),
             "from_name": names.get(debtor, str(debtor)),
@@ -400,11 +401,11 @@ def render_statement(data: dict, html_mode: bool = False) -> str:
         lines.append("Долгов нет — все в расчёте 🎉")
     else:
         if html_mode:
-            lines.append("<i>Прямые долги по парам, без взаимозачёта между разными "
-                         "людьми: «А → Б» значит А должен Б.</i>")
+            lines.append("<i>Минимальное число переводов, чтобы все вышли в ноль: "
+                         "«А → Б» значит А переводит Б.</i>")
         else:
-            lines.append("Прямые долги по парам, без взаимозачёта между разными "
-                         "людьми: «А → Б» значит А должен Б.")
+            lines.append("Минимальное число переводов, чтобы все вышли в ноль: "
+                         "«А → Б» значит А переводит Б.")
         for t in transfers:
             lines.append(
                 f"• {e(t['from_name'])} → {e(t['to_name'])}: {b(t['amount_display'])}")
